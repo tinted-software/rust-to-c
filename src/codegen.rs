@@ -2,9 +2,9 @@
 //! available, GCC's `__builtin_unreachable`) from a module of `rc`-dialect [`FuncOp`]s.
 
 use crate::dialect::{
-    AggregateOp, AllocaOp, ArrayType, AssertOp, BinOp, BinOpKind, BranchOp, CallOp, CastOp,
-    CheckedBinOp, CondBranchOp, ConstOp, ExtractOp, FieldPtrOp, IdxPtrOp, LoadOp, NegOp, NotOp,
-    PtrType, ReturnOp, StoreOp, StructType, SwitchOp, UnreachableOp,
+    AggregateOp, AllocaOp, ArrayType, AssertOp, BinOp, BinOpKind, BranchOp, CallOp, CallVoidOp,
+    CastOp, CheckedBinOp, CondBranchOp, ConstOp, ExtractOp, FieldPtrOp, FloatConstOp, IdxPtrOp,
+    LoadOp, NegOp, NotOp, PtrType, ReturnOp, StoreOp, StructType, SwitchOp, UnreachableOp,
 };
 use pliron::{
     basic_block::BasicBlock,
@@ -15,7 +15,7 @@ use pliron::{
         },
         ops::{FuncOp, ModuleOp},
         type_interfaces::FunctionTypeInterface,
-        types::{FunctionType, IntegerType, Signedness},
+        types::{FP32Type, FP64Type, FunctionType, IntegerType, Signedness},
     },
     context::{Context, Ptr},
     linked_list::ContainsLinkedList,
@@ -41,7 +41,7 @@ pub fn emit_module(ctx: &Context, module: ModuleOp) -> String {
 
     let mut out = String::new();
     out.push_str(
-        "#include <stdint.h>\n#include <stdbool.h>\n#include <stdlib.h>\n#include <limits.h>\n\n",
+        "#include <stdint.h>\n#include <stdbool.h>\n#include <stdlib.h>\n#include <limits.h>\n#include <string.h>\n\n",
     );
 
     let mut typedefs = String::new();
@@ -156,6 +156,12 @@ fn c_type(ctx: &Context, ty: TypeHandle) -> String {
     }
     if let Some(a) = t.downcast_ref::<ArrayType>().cloned() {
         return array_typedef_name(ctx, &a);
+    }
+    if t.downcast_ref::<FP32Type>().is_some() {
+        return "float".to_string();
+    }
+    if t.downcast_ref::<FP64Type>().is_some() {
+        return "double".to_string();
     }
     panic!("unsupported type in C codegen: {}", ty.disp(ctx));
 }
@@ -402,6 +408,33 @@ fn emit_op(ctx: &Context, op_ptr: Ptr<Operation>, state: &mut FnState, out: &mut
         .unwrap();
         return;
     }
+    if let Some(op) = Operation::get_op::<FloatConstOp>(op_ptr, ctx) {
+        let bits = op.get_attr_bits(ctx).unwrap();
+        let result = op.get_result(ctx);
+        let ty = result.get_type(ctx);
+        let t = state.temp_for(ctx, result);
+        let cty = c_type(ctx, ty);
+        let bits_ty = if cty == "float" {
+            "uint32_t"
+        } else {
+            "uint64_t"
+        };
+        let bits_tmp = format!("_fb{}", state.next_temp);
+        state.next_temp += 1;
+        writeln!(
+            out,
+            "    {bits_ty} {bits_tmp} = {}u;",
+            bits.value().to_string_decimal(false)
+        )
+        .unwrap();
+        writeln!(out, "    {cty} {t};").unwrap();
+        writeln!(
+            out,
+            "    memcpy(&{t}, &{bits_tmp}, sizeof({t}));"
+        )
+        .unwrap();
+        return;
+    }
     if let Some(op) = Operation::get_op::<BinOp>(op_ptr, ctx) {
         let opr = op.get_operation().deref(ctx);
         let lhs = opr.get_operand(0);
@@ -550,6 +583,24 @@ fn emit_op(ctx: &Context, op_ptr: Ptr<Operation>, state: &mut FnState, out: &mut
             out,
             "    {} {t} = {}({});",
             c_type(ctx, result_ty),
+            callee.disp(ctx),
+            args_e.join(", ")
+        )
+        .unwrap();
+        return;
+    }
+    if let Some(op) = Operation::get_op::<CallVoidOp>(op_ptr, ctx) {
+        let callee = op.get_attr_void_callee(ctx).unwrap();
+        let opr = op.get_operation().deref(ctx);
+        let args: Vec<Value> = opr.operands().collect();
+        drop(opr);
+        let args_e: Vec<String> = args
+            .into_iter()
+            .map(|v| value_expr(ctx, state, v))
+            .collect();
+        writeln!(
+            out,
+            "    {}({});",
             callee.disp(ctx),
             args_e.join(", ")
         )

@@ -1,4 +1,4 @@
 pub fn compute() -> i32 {
-    let x: f32 = 1.5;
-    x as i32
+    let f = || 1i32;
+    f()
 }

@@ -7,16 +7,16 @@
 
 use crate::diagnostics::Diagnostics;
 use crate::dialect::{
-    AggregateOp, AllocaOp, ArrayType, AssertOp, BinOp, BinOpKind, BranchOp, CallOp, CastOp,
-    CheckedBinOp, CondBranchOp, ConstOp, ExtractOp, FieldPtrOp, IdxPtrOp, NegOp, NotOp, PtrType,
-    ReturnOp, StructType, SwitchOp, UnreachableOp,
+    AggregateOp, AllocaOp, ArrayType, AssertOp, BinOp, BinOpKind, BranchOp, CallOp, CallVoidOp,
+    CastOp, CheckedBinOp, CondBranchOp, ConstOp, ExtractOp, FieldPtrOp, FloatConstOp, IdxPtrOp,
+    NegOp, NotOp, PtrType, ReturnOp, StructType, SwitchOp, UnreachableOp,
 };
 use pliron::{
     basic_block::BasicBlock,
     builtin::{
         attributes::{IdentifierAttr, IntegerAttr},
         ops::FuncOp,
-        types::{FunctionType, IntegerType, Signedness},
+        types::{FP32Type, FP64Type, FunctionType, IntegerType, Signedness},
     },
     context::{Context, Ptr},
     identifier::Identifier,
@@ -36,8 +36,8 @@ use rustc_public::mir::{
     Place, PointerCoercion, ProjectionElem, Rvalue, StatementKind, Terminator, TerminatorKind,
     UnOp as MirUnOp,
 };
-use rustc_public::target::MachineInfo;
-use rustc_public::ty::{AdtKind, ConstantKind, RigidTy, Ty, TyKind};
+use rustc_public::target::{Endian, MachineInfo};
+use rustc_public::ty::{AdtKind, ConstantKind, FloatTy, RigidTy, Ty, TyKind};
 use std::collections::HashMap;
 
 type OpInserter = IRInserter<DummyListener>;
@@ -226,6 +226,12 @@ fn ty_c_tag(ctx: &Context, ty: TypeHandle) -> String {
     if let Some(a) = t.downcast_ref::<ArrayType>() {
         return format!("arr_{}_{}", ty_c_tag(ctx, a.elem_type()), a.len());
     }
+    if t.downcast_ref::<FP32Type>().is_some() {
+        return "float".into();
+    }
+    if t.downcast_ref::<FP64Type>().is_some() {
+        return "double".into();
+    }
     "ty".into()
 }
 
@@ -245,6 +251,11 @@ fn ty_to_type_handle(
         TyKind::RigidTy(RigidTy::Uint(uint_ty)) => Some(
             IntegerType::get(ctx, (uint_ty.num_bytes() * 8) as u32, Signedness::Unsigned).into(),
         ),
+        TyKind::RigidTy(RigidTy::Char) => {
+            Some(IntegerType::get(ctx, 32, Signedness::Unsigned).into())
+        }
+        TyKind::RigidTy(RigidTy::Float(FloatTy::F32)) => Some(FP32Type::get(ctx).into()),
+        TyKind::RigidTy(RigidTy::Float(FloatTy::F64)) => Some(FP64Type::get(ctx).into()),
         TyKind::RigidTy(RigidTy::Tuple(fields)) if fields.is_empty() => {
             diags.push(span, "the unit type `()` as a value is not yet supported");
             None
@@ -292,11 +303,23 @@ fn ty_to_type_handle(
                     field_names.into_iter().zip(field_tys).collect();
                 Some(StructType::get(ctx, name, fields).into())
             }
+            AdtKind::Enum => {
+                let fieldless = def.variants().iter().all(|v| v.fields().is_empty());
+                if !fieldless {
+                    diags.push(
+                        span,
+                        "enums with fields are not yet supported (only fieldless enums)",
+                    );
+                    return None;
+                }
+                let discr_ty = RigidTy::Adt(def, args).discriminant_ty();
+                ty_to_type_handle(ctx, discr_ty, span, diags)
+            }
             other => {
                 diags.push(
                     span,
                     format!(
-                        "ADT kind `{other:?}` is not yet supported: only structs are supported"
+                        "ADT kind `{other:?}` is not yet supported: only structs and fieldless enums are supported"
                     ),
                 );
                 None
@@ -549,6 +572,9 @@ fn lower_place(
                 slice_len = None;
                 place_ty = proj.ty(place_ty).ok()?;
             }
+            ProjectionElem::Downcast(_) => {
+                place_ty = proj.ty(place_ty).ok()?;
+            }
             other => {
                 diags.push(
                     span,
@@ -573,6 +599,25 @@ fn emit_usize_const(ctx: &mut Context, ins: &mut OpInserter, v: u64) -> Value {
     let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&const_op, ctx);
     ins.append_op(ctx, &const_op);
     result
+}
+
+fn emit_int_const(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    dest_ty: TypeHandle,
+    raw: u128,
+) -> Option<Value> {
+    let (width, signedness) = {
+        let borrowed = dest_ty.deref(ctx);
+        let int_ty = borrowed.downcast_ref::<IntegerType>()?;
+        (int_ty.width(), int_ty.signedness())
+    };
+    let int_ty = IntegerType::get(ctx, width, signedness);
+    let attr = IntegerAttr::new(int_ty, APInt::from_u128(raw, bw(width as usize)));
+    let const_op = ConstOp::new(ctx, attr);
+    let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&const_op, ctx);
+    ins.append_op(ctx, &const_op);
+    Some(result)
 }
 
 fn emit_bool_const(ctx: &mut Context, ins: &mut OpInserter, v: bool) -> Value {
@@ -671,7 +716,14 @@ fn lower_rvalue(
                 }
             }
         }
-        Rvalue::Cast(CastKind::IntToInt, operand, _ty) => {
+        Rvalue::Cast(
+            CastKind::IntToInt
+            | CastKind::FloatToInt
+            | CastKind::IntToFloat
+            | CastKind::FloatToFloat,
+            operand,
+            _ty,
+        ) => {
             let v = lower_operand(ctx, ins, slots, body, operand, span, diags)?;
             let op = CastOp::new(ctx, dest_ty, v);
             let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
@@ -698,6 +750,12 @@ fn lower_rvalue(
         Rvalue::Aggregate(kind, operands) => {
             use rustc_public::mir::AggregateKind;
             match kind {
+                AggregateKind::Adt(def, variant_idx, _, _, _)
+                    if def.kind() == AdtKind::Enum =>
+                {
+                    let discr = def.discriminant_for_variant(*variant_idx);
+                    emit_int_const(ctx, ins, dest_ty, discr.val)
+                }
                 AggregateKind::Tuple | AggregateKind::Adt(..) | AggregateKind::Array(_) => {
                     let mut fields = Vec::with_capacity(operands.len());
                     for op in operands {
@@ -716,6 +774,21 @@ fn lower_rvalue(
                     );
                     None
                 }
+            }
+        }
+        Rvalue::Discriminant(place) => {
+            let p = lower_place(ctx, ins, slots, body, place, span, diags)?;
+            let load = crate::dialect::LoadOp::new(ctx, p.addr, p.ty);
+            let v = pliron::builtin::op_interfaces::OneResultInterface::get_result(&load, ctx);
+            ins.append_op(ctx, &load);
+            if p.ty == dest_ty {
+                Some(v)
+            } else {
+                let op = CastOp::new(ctx, dest_ty, v);
+                let result =
+                    pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+                ins.append_op(ctx, &op);
+                Some(result)
             }
         }
         Rvalue::Repeat(operand, count) => {
@@ -885,60 +958,122 @@ fn lower_const(
     diags: &mut Diagnostics,
 ) -> Option<Value> {
     let ty = c.ty();
-    let signedness = match ty.kind() {
-        TyKind::RigidTy(RigidTy::Bool) => Signedness::Signless,
-        TyKind::RigidTy(RigidTy::Int(_)) => Signedness::Signed,
-        TyKind::RigidTy(RigidTy::Uint(_)) => Signedness::Unsigned,
+    match ty.kind() {
+        TyKind::RigidTy(RigidTy::Float(ft @ (FloatTy::F32 | FloatTy::F64))) => {
+            let bits_width = if matches!(ft, FloatTy::F32) { 32u32 } else { 64u32 };
+            let bits = match c.const_.kind() {
+                ConstantKind::Allocated(alloc) => {
+                    let bytes = match alloc.raw_bytes() {
+                        Ok(b) => b,
+                        Err(_) => {
+                            diags.push(span, "float constant bytes could not be read");
+                            return None;
+                        }
+                    };
+                    read_float_bits(&bytes, bits_width, span, diags)?
+                }
+                ConstantKind::ZeroSized => 0u128,
+                _ => {
+                    diags.push(span, "unsupported float constant kind");
+                    return None;
+                }
+            };
+            let int_ty = IntegerType::get(ctx, bits_width, Signedness::Unsigned);
+            let attr = IntegerAttr::new(int_ty, APInt::from_u128(bits, bw(bits_width as usize)));
+            let result_ty = ty_to_type_handle(ctx, ty, span, diags)?;
+            let op = FloatConstOp::new(ctx, attr, result_ty);
+            let result =
+                pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+            ins.append_op(ctx, &op);
+            Some(result)
+        }
+        TyKind::RigidTy(RigidTy::Bool)
+        | TyKind::RigidTy(RigidTy::Int(_))
+        | TyKind::RigidTy(RigidTy::Uint(_))
+        | TyKind::RigidTy(RigidTy::Char) => {
+            let signedness = match ty.kind() {
+                TyKind::RigidTy(RigidTy::Bool) => Signedness::Signless,
+                TyKind::RigidTy(RigidTy::Int(_)) => Signedness::Signed,
+                _ => Signedness::Unsigned,
+            };
+            let width = match ty.kind() {
+                TyKind::RigidTy(RigidTy::Bool) => 1u32,
+                TyKind::RigidTy(RigidTy::Int(t)) => (t.num_bytes() * 8) as u32,
+                TyKind::RigidTy(RigidTy::Uint(t)) => (t.num_bytes() * 8) as u32,
+                TyKind::RigidTy(RigidTy::Char) => 32u32,
+                _ => unreachable!(),
+            };
+            let raw: u128 = match c.const_.kind() {
+                ConstantKind::Allocated(alloc) => match alloc.read_uint() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        diags.push(span, "constant value could not be read as an integer");
+                        return None;
+                    }
+                },
+                ConstantKind::Ty(_) => match c.const_.eval_target_usize() {
+                    Ok(v) => v as u128,
+                    Err(_) => {
+                        diags.push(
+                            span,
+                            "only target-usize-representable `const` generics are supported",
+                        );
+                        return None;
+                    }
+                },
+                ConstantKind::Unevaluated(_) => {
+                    diags.push(span, "unevaluated constants are not yet supported");
+                    return None;
+                }
+                ConstantKind::ZeroSized => 0u128,
+                ConstantKind::Param(_) => {
+                    diags.push(span, "const generic parameters are not yet supported");
+                    return None;
+                }
+            };
+            let int_ty = IntegerType::get(ctx, width, signedness);
+            let attr = IntegerAttr::new(int_ty, APInt::from_u128(raw, bw(width as usize)));
+            let const_op = ConstOp::new(ctx, attr);
+            let result =
+                pliron::builtin::op_interfaces::OneResultInterface::get_result(&const_op, ctx);
+            ins.append_op(ctx, &const_op);
+            Some(result)
+        }
         other => {
             diags.push(
                 span,
-                format!(
-                    "unsupported constant type `{other:?}` is not yet supported: only integers and bool are supported"
-                ),
+                format!("unsupported constant type `{other:?}` is not yet supported"),
             );
-            return None;
+            None
+        }
+    }
+}
+
+fn read_float_bits(
+    bytes: &[u8],
+    bits_width: u32,
+    span: rustc_public::ty::Span,
+    diags: &mut Diagnostics,
+) -> Option<u128> {
+    let n = (bits_width / 8) as usize;
+    if bytes.len() != n {
+        diags.push(span, "float constant has unexpected size");
+        return None;
+    }
+    let mut buf = [0u8; 8];
+    buf[..n].copy_from_slice(bytes);
+    let v = match MachineInfo::target_endianness() {
+        Endian::Little => u64::from_le_bytes(buf),
+        Endian::Big => {
+            buf.rotate_right(8 - n);
+            u64::from_be_bytes(buf)
         }
     };
-    let width = match ty.kind() {
-        TyKind::RigidTy(RigidTy::Bool) => 1u32,
-        TyKind::RigidTy(RigidTy::Int(t)) => (t.num_bytes() * 8) as u32,
-        TyKind::RigidTy(RigidTy::Uint(t)) => (t.num_bytes() * 8) as u32,
-        _ => unreachable!("checked above"),
-    };
-    let raw: u128 = match c.const_.kind() {
-        ConstantKind::Allocated(alloc) => match alloc.read_uint() {
-            Ok(v) => v,
-            Err(_) => {
-                diags.push(span, "constant value could not be read as an integer");
-                return None;
-            }
-        },
-        ConstantKind::Ty(_) => match c.const_.eval_target_usize() {
-            Ok(v) => v as u128,
-            Err(_) => {
-                diags.push(
-                    span,
-                    "only target-usize-representable `const` generics are supported",
-                );
-                return None;
-            }
-        },
-        ConstantKind::Unevaluated(_) => {
-            diags.push(span, "unevaluated constants are not yet supported");
-            return None;
-        }
-        ConstantKind::ZeroSized => 0u128,
-        ConstantKind::Param(_) => {
-            diags.push(span, "const generic parameters are not yet supported");
-            return None;
-        }
-    };
-    let int_ty = IntegerType::get(ctx, width, signedness);
-    let attr = IntegerAttr::new(int_ty, APInt::from_u128(raw as u128, bw(width as usize)));
-    let const_op = ConstOp::new(ctx, attr);
-    let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&const_op, ctx);
-    ins.append_op(ctx, &const_op);
-    Some(result)
+    if bits_width == 32 {
+        Some((v as u32) as u128)
+    } else {
+        Some(v as u128)
+    }
 }
 
 fn lower_terminator(
@@ -1058,13 +1193,6 @@ fn lower_terminator(
                 destination.ty(body.locals()).ok().map(|t| t.kind()),
                 Some(TyKind::RigidTy(RigidTy::Tuple(fs))) if fs.is_empty()
             );
-            if dest_is_unit {
-                diags.push(span, "calls returning `()` are not yet supported");
-                return false;
-            }
-            let Some(dest) = lower_place(ctx, ins, slots, body, destination, span, diags) else {
-                return false;
-            };
             let callee_attr = IdentifierAttr::new(
                 callee_instance
                     .mangled_name()
@@ -1072,11 +1200,21 @@ fn lower_terminator(
                     .try_into()
                     .expect("mangled names are valid identifiers"),
             );
-            let call = CallOp::new(ctx, callee_attr, arg_vals, dest.ty);
-            let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&call, ctx);
-            ins.append_op(ctx, &call);
-            let store = crate::dialect::StoreOp::new(ctx, dest.addr, result);
-            ins.append_op(ctx, &store);
+            if dest_is_unit {
+                let call = CallVoidOp::new(ctx, callee_attr, arg_vals);
+                ins.append_op(ctx, &call);
+            } else {
+                let Some(dest) = lower_place(ctx, ins, slots, body, destination, span, diags)
+                else {
+                    return false;
+                };
+                let call = CallOp::new(ctx, callee_attr, arg_vals, dest.ty);
+                let result =
+                    pliron::builtin::op_interfaces::OneResultInterface::get_result(&call, ctx);
+                ins.append_op(ctx, &call);
+                let store = crate::dialect::StoreOp::new(ctx, dest.addr, result);
+                ins.append_op(ctx, &store);
+            }
             callees.push(callee_instance);
 
             match target {
@@ -1089,6 +1227,16 @@ fn lower_terminator(
                     ins.append_op(ctx, &op);
                 }
             }
+            true
+        }
+        TerminatorKind::Drop { target, .. } => {
+            let br = BranchOp::new(ctx, blocks[*target]);
+            ins.append_op(ctx, &br);
+            true
+        }
+        TerminatorKind::Abort => {
+            let op = UnreachableOp::new(ctx);
+            ins.append_op(ctx, &op);
             true
         }
         TerminatorKind::Assert {

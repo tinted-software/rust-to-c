@@ -160,7 +160,7 @@ fn unsupported_construct_is_rejected_with_diagnostic() {
     let (status, _stdout, stderr) = translate("unsupported.rs", &dir);
     assert!(
         !status.success(),
-        "translator should reject `f32`, but it succeeded"
+        "translator should reject closures, but it succeeded"
     );
     assert!(
         stderr.contains("not yet supported"),
@@ -204,4 +204,27 @@ fn overflow_checked_add_aborts_on_overflow() {
         run_fixture_with("overflow_abort.rs", &["-C", "overflow-checks=on"]).is_none(),
         "overflow should abort (exit via signal)"
     );
+}
+
+#[test]
+fn void_calls_and_mut_refs() {
+    // bump(&mut n) twice: 0 -> 2
+    assert_eq!(run_fixture("unit.rs"), 2);
+}
+
+#[test]
+fn floats_cast_to_i32() {
+    // (1.5f32 as f64 * 2.0) as i32 == 3
+    assert_eq!(run_fixture("floats.rs"), 3);
+}
+
+#[test]
+fn fieldless_enum_match() {
+    // Lane::Right = 4 matches 20
+    assert_eq!(run_fixture("enums.rs"), 20);
+}
+
+#[test]
+fn char_as_i32() {
+    assert_eq!(run_fixture("char.rs"), 65);
 }

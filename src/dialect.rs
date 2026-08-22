@@ -536,6 +536,58 @@ impl CallOp {
     }
 }
 
+/// A direct call to a `()`-returning (C `void`) function.
+#[pliron_op(
+    name = "rc.callvoid",
+    format = "`@`attr($void_callee, $IdentifierAttr) `(` operands(CharSpace(`,`)) `)`",
+    interfaces = [pliron::builtin::op_interfaces::NResultsInterface<0>],
+    attributes = (void_callee: IdentifierAttr),
+    verifier = "succ",
+)]
+pub struct CallVoidOp;
+
+impl CallVoidOp {
+    pub fn new(ctx: &mut Context, callee: IdentifierAttr, args: Vec<Value>) -> Self {
+        let op = Operation::new(
+            ctx,
+            Self::get_concrete_op_info(),
+            vec![],
+            args,
+            vec![],
+            0,
+        );
+        let op = CallVoidOp { op };
+        op.set_attr_void_callee(ctx, callee);
+        op
+    }
+}
+
+/// A floating-point literal, stored as IEEE bits.
+#[pliron_op(
+    name = "rc.fconst",
+    format = "attr($bits, $IntegerAttr) ` : ` type($0)",
+    interfaces = [pliron::builtin::op_interfaces::NOpdsInterface<0>, pliron::builtin::op_interfaces::OneResultInterface],
+    attributes = (bits: IntegerAttr),
+    verifier = "succ",
+)]
+pub struct FloatConstOp;
+
+impl FloatConstOp {
+    pub fn new(ctx: &mut Context, bits: IntegerAttr, result_ty: TypeHandle) -> Self {
+        let op = Operation::new(
+            ctx,
+            Self::get_concrete_op_info(),
+            vec![result_ty],
+            vec![],
+            vec![],
+            0,
+        );
+        let op = FloatConstOp { op };
+        op.set_attr_bits(ctx, bits);
+        op
+    }
+}
+
 /// Unconditional branch to one successor block.
 #[pliron_op(
     name = "rc.br",
