@@ -542,13 +542,23 @@ fn emit_op(ctx: &Context, op_ptr: Ptr<Operation>, state: &mut FnState, out: &mut
                 .join(", ")
         };
         writeln!(out, "    static const uint8_t {arr}[] = {{ {inits} }};").unwrap();
-        writeln!(
-            out,
-            "    {} {t} = {{ (uint8_t*){arr}, {} }};",
-            c_type(ctx, ty),
-            bytes.len()
-        )
-        .unwrap();
+        if ty.deref(ctx).downcast_ref::<PtrType>().is_some() {
+            writeln!(
+                out,
+                "    {} {t} = ({}){arr};",
+                c_type(ctx, ty),
+                c_type(ctx, ty)
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                out,
+                "    {} {t} = {{ (uint8_t*){arr}, {} }};",
+                c_type(ctx, ty),
+                bytes.len()
+            )
+            .unwrap();
+        }
         return;
     }
     if let Some(op) = Operation::get_op::<BinOp>(op_ptr, ctx) {

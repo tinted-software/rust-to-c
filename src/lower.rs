@@ -63,11 +63,7 @@ pub fn lower_function(
     diags: &mut Diagnostics,
 ) -> Option<Lowered> {
     let body = instance.body()?;
-    let name: pliron::identifier::Identifier = instance
-        .mangled_name()
-        .as_str()
-        .try_into()
-        .expect("mangled names are valid identifiers");
+    let name = ident(instance.mangled_name().as_str());
 
     let mut arg_tys = Vec::with_capacity(body.arg_locals().len());
     for local in body.arg_locals() {
@@ -1225,7 +1221,9 @@ fn lower_const(
             ins.append_op(ctx, &const_op);
             Some(result)
         }
-        TyKind::RigidTy(RigidTy::Ref(_, inner, _)) if is_str_or_byte_slice(inner) => {
+        TyKind::RigidTy(RigidTy::Ref(_, inner, _))
+            if is_str_or_byte_slice(inner) || is_byte_array(inner) =>
+        {
             let bytes = match c.const_.kind() {
                 ConstantKind::Allocated(alloc) => match allocated_pointee_bytes(&alloc) {
                     Some(b) => b,
@@ -1267,6 +1265,14 @@ fn is_str_or_byte_slice(inner: Ty) -> bool {
         }
         _ => false,
     }
+}
+
+fn is_byte_array(inner: Ty) -> bool {
+    matches!(
+        inner.kind(),
+        TyKind::RigidTy(RigidTy::Array(elem, _))
+            if matches!(elem.kind(), TyKind::RigidTy(RigidTy::Uint(rustc_public::ty::UintTy::U8)))
+    )
 }
 
 fn allocated_pointee_bytes(alloc: &rustc_public::ty::Allocation) -> Option<Vec<u8>> {
@@ -1387,12 +1393,8 @@ fn lower_terminator(
             args,
             destination,
             target,
-            unwind,
+            unwind: _,
         } => {
-            if matches!(unwind, rustc_public::mir::UnwindAction::Cleanup(_)) {
-                diags.push(span, "panic-unwinding calls are not yet supported");
-                return false;
-            }
             if target.is_none() {
                 diags.push(
                     span,
@@ -1423,13 +1425,7 @@ fn lower_terminator(
                 destination.ty(body.locals()).ok().map(|t| t.kind()),
                 Some(TyKind::RigidTy(RigidTy::Tuple(fs))) if fs.is_empty()
             );
-            let callee_attr = IdentifierAttr::new(
-                callee_instance
-                    .mangled_name()
-                    .as_str()
-                    .try_into()
-                    .expect("mangled names are valid identifiers"),
-            );
+            let callee_attr = IdentifierAttr::new(ident(callee_instance.mangled_name().as_str()));
             if dest_is_unit {
                 let call = CallVoidOp::new(ctx, callee_attr, arg_vals);
                 ins.append_op(ctx, &call);
@@ -1464,7 +1460,7 @@ fn lower_terminator(
             ins.append_op(ctx, &br);
             true
         }
-        TerminatorKind::Abort => {
+        TerminatorKind::Resume | TerminatorKind::Abort => {
             let op = UnreachableOp::new(ctx);
             ins.append_op(ctx, &op);
             true
@@ -1473,13 +1469,9 @@ fn lower_terminator(
             cond,
             expected,
             target,
-            unwind,
+            unwind: _,
             ..
         } => {
-            if matches!(unwind, rustc_public::mir::UnwindAction::Cleanup(_)) {
-                diags.push(span, "panic-unwinding asserts are not yet supported");
-                return false;
-            }
             let Some(cond_v) = lower_operand(ctx, ins, slots, body, cond, span, diags) else {
                 return false;
             };

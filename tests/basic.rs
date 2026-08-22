@@ -260,3 +260,8 @@ fn extern_c_call_is_prototyped() {
         7
     );
 }
+
+#[test]
+fn byte_array_literal() {
+    assert_eq!(run_fixture("byte_array.rs"), 97 + 98);
+}
