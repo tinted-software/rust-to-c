@@ -225,6 +225,12 @@ fn fieldless_enum_match() {
 }
 
 #[test]
+fn enum_with_fields_match() {
+    // E::C(3, 4) => 7
+    assert_eq!(run_fixture("enum_data.rs"), 7);
+}
+
+#[test]
 fn char_as_i32() {
     assert_eq!(run_fixture("char.rs"), 65);
 }
@@ -232,4 +238,9 @@ fn char_as_i32() {
 #[test]
 fn nonnull_pattern_type() {
     assert_eq!(run_fixture("nonnull.rs"), 7);
+}
+
+#[test]
+fn str_literal_len() {
+    assert_eq!(run_fixture("str.rs"), 2);
 }

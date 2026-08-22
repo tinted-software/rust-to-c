@@ -4,7 +4,8 @@
 use crate::dialect::{
     AggregateOp, AllocaOp, ArrayType, AssertOp, BinOp, BinOpKind, BranchOp, CallOp, CallVoidOp,
     CastOp, CheckedBinOp, CondBranchOp, ConstOp, ExtractOp, FieldPtrOp, FloatConstOp, IdxPtrOp,
-    LoadOp, NegOp, NotOp, PtrType, ReturnOp, StoreOp, StructType, SwitchOp, UnreachableOp,
+    LoadOp, NegOp, NotOp, PtrType, ReturnOp, StoreOp, StrConstOp, StructType, SwitchOp, UnionType,
+    UnreachableOp,
 };
 use pliron::{
     basic_block::BasicBlock,
@@ -121,6 +122,21 @@ fn emit_typedefs(ctx: &Context, ty: TypeHandle, out: &mut String, seen: &mut Has
             write!(out, "{} {fname}; ", c_type(ctx, fty)).unwrap();
         }
         writeln!(out, "}} {name};").unwrap();
+        return;
+    }
+    if let Some(u) = t.downcast_ref::<UnionType>().cloned() {
+        for (_fname, fty) in u.fields() {
+            emit_typedefs(ctx, fty, out, seen);
+        }
+        let name = u.name().to_string();
+        if !seen.insert(name.clone()) {
+            return;
+        }
+        write!(out, "typedef union {{ ").unwrap();
+        for (fname, fty) in u.fields() {
+            write!(out, "{} {fname}; ", c_type(ctx, fty)).unwrap();
+        }
+        writeln!(out, "}} {name};").unwrap();
     }
 }
 
@@ -154,6 +170,9 @@ fn c_type(ctx: &Context, ty: TypeHandle) -> String {
     if let Some(s) = t.downcast_ref::<StructType>() {
         return s.name().to_string();
     }
+    if let Some(u) = t.downcast_ref::<UnionType>() {
+        return u.name().to_string();
+    }
     if let Some(a) = t.downcast_ref::<ArrayType>().cloned() {
         return array_typedef_name(ctx, &a);
     }
@@ -164,6 +183,14 @@ fn c_type(ctx: &Context, ty: TypeHandle) -> String {
         return "double".to_string();
     }
     panic!("unsupported type in C codegen: {}", ty.disp(ctx));
+}
+
+fn is_scalar_ty(ctx: &Context, ty: TypeHandle) -> bool {
+    let t = ty.deref(ctx);
+    t.downcast_ref::<IntegerType>().is_some()
+        || t.downcast_ref::<PtrType>().is_some()
+        || t.downcast_ref::<FP32Type>().is_some()
+        || t.downcast_ref::<FP64Type>().is_some()
 }
 
 fn pointee(ctx: &Context, ptr_val: Value) -> TypeHandle {
@@ -428,9 +455,31 @@ fn emit_op(ctx: &Context, op_ptr: Ptr<Operation>, state: &mut FnState, out: &mut
         )
         .unwrap();
         writeln!(out, "    {cty} {t};").unwrap();
+        writeln!(out, "    memcpy(&{t}, &{bits_tmp}, sizeof({t}));").unwrap();
+        return;
+    }
+    if let Some(op) = Operation::get_op::<StrConstOp>(op_ptr, ctx) {
+        let bytes: Vec<u8> = op.get_attr_bytes(ctx).unwrap().as_ref().clone();
+        let result = op.get_result(ctx);
+        let ty = result.get_type(ctx);
+        let t = state.temp_for(ctx, result);
+        let arr = format!("_sb{}", state.next_temp);
+        state.next_temp += 1;
+        let inits = if bytes.is_empty() {
+            "0".to_string()
+        } else {
+            bytes
+                .iter()
+                .map(|b| b.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        writeln!(out, "    static const uint8_t {arr}[] = {{ {inits} }};").unwrap();
         writeln!(
             out,
-            "    memcpy(&{t}, &{bits_tmp}, sizeof({t}));"
+            "    {} {t} = {{ (uint8_t*){arr}, {} }};",
+            c_type(ctx, ty),
+            bytes.len()
         )
         .unwrap();
         return;
@@ -560,11 +609,17 @@ fn emit_op(ctx: &Context, op_ptr: Ptr<Operation>, state: &mut FnState, out: &mut
     if let Some(op) = Operation::get_op::<CastOp>(op_ptr, ctx) {
         let operand = op.get_operand(ctx);
         let result_ty = op.get_operation().deref(ctx).get_result(0).get_type(ctx);
+        let src_ty = operand.get_type(ctx);
         let e = value_expr(ctx, state, operand);
         let result = op.get_result(ctx);
         let t = state.temp_for(ctx, result);
         let cty = c_type(ctx, result_ty);
-        writeln!(out, "    {cty} {t} = ({cty}){e};").unwrap();
+        if is_scalar_ty(ctx, result_ty) && is_scalar_ty(ctx, src_ty) {
+            writeln!(out, "    {cty} {t} = ({cty}){e};").unwrap();
+        } else {
+            writeln!(out, "    {cty} {t};").unwrap();
+            writeln!(out, "    {{ __typeof__({e}) _src = ({e}); memcpy(&{t}, &_src, sizeof({t}) < sizeof(_src) ? sizeof({t}) : sizeof(_src)); }}").unwrap();
+        }
         return;
     }
     if let Some(op) = Operation::get_op::<CallOp>(op_ptr, ctx) {
@@ -598,13 +653,7 @@ fn emit_op(ctx: &Context, op_ptr: Ptr<Operation>, state: &mut FnState, out: &mut
             .into_iter()
             .map(|v| value_expr(ctx, state, v))
             .collect();
-        writeln!(
-            out,
-            "    {}({});",
-            callee.disp(ctx),
-            args_e.join(", ")
-        )
-        .unwrap();
+        writeln!(out, "    {}({});", callee.disp(ctx), args_e.join(", ")).unwrap();
         return;
     }
     if let Some(op) = Operation::get_op::<BranchOp>(op_ptr, ctx) {
@@ -684,6 +733,12 @@ fn emit_op(ctx: &Context, op_ptr: Ptr<Operation>, state: &mut FnState, out: &mut
 fn field_c_name(ctx: &Context, struct_ty: TypeHandle, idx: usize) -> String {
     if let Some(s) = struct_ty.deref(ctx).downcast_ref::<StructType>() {
         return s
+            .field_name(idx)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| format!("_{idx}"));
+    }
+    if let Some(u) = struct_ty.deref(ctx).downcast_ref::<UnionType>() {
+        return u
             .field_name(idx)
             .map(|n| n.to_string())
             .unwrap_or_else(|| format!("_{idx}"));

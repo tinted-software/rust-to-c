@@ -7,7 +7,7 @@
 
 use pliron::{
     basic_block::BasicBlock,
-    builtin::attributes::{BoolAttr, IdentifierAttr, IntegerAttr, TypeAttr, VecAttr},
+    builtin::attributes::{BoolAttr, BytesAttr, IdentifierAttr, IntegerAttr, TypeAttr, VecAttr},
     context::{Context, Ptr},
     derive::{pliron_attr, pliron_op, pliron_type},
     identifier::Identifier,
@@ -56,6 +56,53 @@ impl StructType {
         let (field_names, field_tys): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
         Self::instantiate(
             StructType {
+                name,
+                field_names,
+                field_tys,
+            },
+            ctx,
+        )
+    }
+
+    pub fn name(&self) -> &Identifier {
+        &self.name
+    }
+
+    pub fn fields(&self) -> impl Iterator<Item = (&Identifier, TypeHandle)> {
+        self.field_names.iter().zip(self.field_tys.iter().copied())
+    }
+
+    pub fn field_ty(&self, index: usize) -> Option<TypeHandle> {
+        self.field_tys.get(index).copied()
+    }
+
+    pub fn field_name(&self, index: usize) -> Option<&Identifier> {
+        self.field_names.get(index)
+    }
+}
+
+/// A C union, used as the payload of a tagged Rust enum.
+#[pliron_type(
+    name = "rc.union",
+    format = "$name ` {` vec($field_names, CharSpace(`,`)) ` : ` vec($field_tys, CharSpace(`,`)) `}`",
+    verifier = "succ"
+)]
+#[derive(Hash, PartialEq, Eq, Debug, Clone)]
+pub struct UnionType {
+    name: Identifier,
+    field_names: Vec<Identifier>,
+    field_tys: Vec<TypeHandle>,
+}
+
+impl UnionType {
+    pub fn get(
+        ctx: &Context,
+        name: Identifier,
+        fields: Vec<(Identifier, TypeHandle)>,
+    ) -> TypedHandle<Self> {
+        let (field_names, field_tys): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
+        Self::instantiate(
+            UnionType {
                 name,
                 field_names,
                 field_tys,
@@ -265,6 +312,32 @@ impl AggregateOp {
             0,
         );
         AggregateOp { op }
+    }
+}
+
+/// A `&str` / `&[u8]` literal: pointer + length over a private static byte array.
+#[pliron_op(
+    name = "rc.strconst",
+    format = "attr($bytes, $BytesAttr) ` : ` type($0)",
+    interfaces = [pliron::builtin::op_interfaces::NOpdsInterface<0>, pliron::builtin::op_interfaces::OneResultInterface],
+    attributes = (bytes: BytesAttr),
+    verifier = "succ",
+)]
+pub struct StrConstOp;
+
+impl StrConstOp {
+    pub fn new(ctx: &mut Context, bytes: Vec<u8>, result_ty: TypeHandle) -> Self {
+        let op = Operation::new(
+            ctx,
+            Self::get_concrete_op_info(),
+            vec![result_ty],
+            vec![],
+            vec![],
+            0,
+        );
+        let op = StrConstOp { op };
+        op.set_attr_bytes(ctx, BytesAttr::new(bytes));
+        op
     }
 }
 
@@ -548,14 +621,7 @@ pub struct CallVoidOp;
 
 impl CallVoidOp {
     pub fn new(ctx: &mut Context, callee: IdentifierAttr, args: Vec<Value>) -> Self {
-        let op = Operation::new(
-            ctx,
-            Self::get_concrete_op_info(),
-            vec![],
-            args,
-            vec![],
-            0,
-        );
+        let op = Operation::new(ctx, Self::get_concrete_op_info(), vec![], args, vec![], 0);
         let op = CallVoidOp { op };
         op.set_attr_void_callee(ctx, callee);
         op

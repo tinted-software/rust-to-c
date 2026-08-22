@@ -9,7 +9,7 @@ use crate::diagnostics::Diagnostics;
 use crate::dialect::{
     AggregateOp, AllocaOp, ArrayType, AssertOp, BinOp, BinOpKind, BranchOp, CallOp, CallVoidOp,
     CastOp, CheckedBinOp, CondBranchOp, ConstOp, ExtractOp, FieldPtrOp, FloatConstOp, IdxPtrOp,
-    NegOp, NotOp, PtrType, ReturnOp, StructType, SwitchOp, UnreachableOp,
+    NegOp, NotOp, PtrType, ReturnOp, StrConstOp, StructType, SwitchOp, UnionType, UnreachableOp,
 };
 use pliron::{
     basic_block::BasicBlock,
@@ -30,6 +30,7 @@ use pliron::{
 };
 use rustc_public::CrateDef;
 use rustc_public::CrateDefType;
+use rustc_public::mir::alloc::GlobalAlloc;
 use rustc_public::mir::mono::Instance;
 use rustc_public::mir::{
     BasicBlockIdx, BinOp as MirBinOp, Body, CastKind, ConstOperand, Local, Operand as MirOperand,
@@ -189,6 +190,85 @@ fn as_ptr_elem(ctx: &Context, ty: TypeHandle) -> Option<TypeHandle> {
         .map(|p| p.elem_type())
 }
 
+fn as_union(ctx: &Context, ty: TypeHandle) -> Option<UnionType> {
+    ty.deref(ctx).downcast_ref::<UnionType>().cloned()
+}
+
+fn is_tagged_enum(ctx: &Context, ty: TypeHandle) -> bool {
+    let Some(s) = as_struct(ctx, ty) else {
+        return false;
+    };
+    s.field_name(0).map(|n| n.to_string()) == Some("tag".into())
+        && s.field_name(1).map(|n| n.to_string()) == Some("data".into())
+        && s.field_ty(1).is_some_and(|d| as_union(ctx, d).is_some())
+}
+
+fn enum_to_type_handle(
+    ctx: &mut Context,
+    def: rustc_public::ty::AdtDef,
+    args: rustc_public::ty::GenericArgs,
+    span: rustc_public::ty::Span,
+    diags: &mut Diagnostics,
+) -> Option<TypeHandle> {
+    let fieldless = def.variants().iter().all(|v| v.fields().is_empty());
+    let discr_ty = ty_to_type_handle(
+        ctx,
+        RigidTy::Adt(def, args.clone()).discriminant_ty(),
+        span,
+        diags,
+    )?;
+    if fieldless {
+        return Some(discr_ty);
+    }
+    let mut payloads = Vec::new();
+    for (i, variant) in def.variants().into_iter().enumerate() {
+        let rust_fields = variant.fields();
+        let mut field_tys = Vec::new();
+        let mut field_names = Vec::new();
+        for (j, f) in rust_fields.iter().enumerate() {
+            field_tys.push(ty_to_type_handle(ctx, f.ty_with_args(&args), span, diags)?);
+            let n = f.name.clone();
+            field_names.push(if n.is_empty() {
+                ident(&format!("_{j}"))
+            } else {
+                ident(&n)
+            });
+        }
+        let payload = if field_tys.is_empty() {
+            unit_ty(ctx)?
+        } else {
+            let mut tag = format!("rc_ev_{}_{i}", def.trimmed_name());
+            for f in &field_tys {
+                tag.push('_');
+                tag.push_str(&ty_c_tag(ctx, *f));
+            }
+            let fields: Vec<(Identifier, TypeHandle)> =
+                field_names.into_iter().zip(field_tys).collect();
+            StructType::get(ctx, ident(&tag), fields).into()
+        };
+        payloads.push((ident(&format!("v{i}")), payload));
+    }
+    let mut uname = format!("rc_eu_{}", def.trimmed_name());
+    for (_, p) in &payloads {
+        uname.push('_');
+        uname.push_str(&ty_c_tag(ctx, *p));
+    }
+    let union_ty: TypeHandle = UnionType::get(ctx, ident(&uname), payloads).into();
+    let mut sname = format!("rc_e_{}", def.trimmed_name());
+    sname.push('_');
+    sname.push_str(&ty_c_tag(ctx, discr_ty));
+    sname.push('_');
+    sname.push_str(&ty_c_tag(ctx, union_ty));
+    Some(
+        StructType::get(
+            ctx,
+            ident(&sname),
+            vec![(ident("tag"), discr_ty), (ident("data"), union_ty)],
+        )
+        .into(),
+    )
+}
+
 fn ident(s: &str) -> Identifier {
     let mut out = String::new();
     for c in s.chars() {
@@ -222,6 +302,9 @@ fn ty_c_tag(ctx: &Context, ty: TypeHandle) -> String {
     }
     if let Some(s) = t.downcast_ref::<StructType>() {
         return s.name().to_string();
+    }
+    if let Some(u) = t.downcast_ref::<UnionType>() {
+        return u.name().to_string();
     }
     if let Some(a) = t.downcast_ref::<ArrayType>() {
         return format!("arr_{}_{}", ty_c_tag(ctx, a.elem_type()), a.len());
@@ -300,18 +383,7 @@ fn ty_to_type_handle(
                     field_names.into_iter().zip(field_tys).collect();
                 Some(StructType::get(ctx, name, fields).into())
             }
-            AdtKind::Enum => {
-                let fieldless = def.variants().iter().all(|v| v.fields().is_empty());
-                if !fieldless {
-                    diags.push(
-                        span,
-                        "enums with fields are not yet supported (only fieldless enums)",
-                    );
-                    return None;
-                }
-                let discr_ty = RigidTy::Adt(def, args).discriminant_ty();
-                ty_to_type_handle(ctx, discr_ty, span, diags)
-            }
+            AdtKind::Enum => enum_to_type_handle(ctx, def, args, span, diags),
             other => {
                 diags.push(
                     span,
@@ -351,6 +423,10 @@ fn ty_to_type_handle(
                 }
             }
         }
+        TyKind::RigidTy(RigidTy::FnPtr(_)) | TyKind::RigidTy(RigidTy::FnDef(_, _)) => {
+            let elem: TypeHandle = IntegerType::get(ctx, 8, Signedness::Unsigned).into();
+            Some(PtrType::get(ctx, elem).into())
+        }
         other => {
             diags.push(
                 span,
@@ -359,6 +435,12 @@ fn ty_to_type_handle(
             None
         }
     }
+}
+
+fn variant_to_usize(idx: rustc_public::ty::VariantIdx) -> usize {
+    // `IndexedVal` lives on `rustc_public_bridge` and is only `pub(crate)` in
+    // `rustc_public` today. Switch to the rustc_public re-export once it exists.
+    rustc_public_bridge::IndexedVal::to_index(&idx)
 }
 
 fn unit_ty(ctx: &mut Context) -> Option<TypeHandle> {
@@ -438,6 +520,37 @@ fn lower_statement(
             ins.append_op(ctx, &store);
             true
         }
+        StatementKind::SetDiscriminant {
+            place,
+            variant_index,
+        } => {
+            let Some(dest) = lower_place(ctx, ins, slots, body, place, span, diags) else {
+                return false;
+            };
+            let Some(TyKind::RigidTy(RigidTy::Adt(def, _))) =
+                place.ty(body.locals()).ok().map(|t| t.kind())
+            else {
+                diags.push(span, "set_discriminant on a non-ADT place");
+                return false;
+            };
+            let discr = def.discriminant_for_variant(*variant_index);
+            if is_tagged_enum(ctx, dest.ty) {
+                let tag_ty = as_struct(ctx, dest.ty).and_then(|s| s.field_ty(0)).unwrap();
+                let tag_ptr = emit_fieldptr(ctx, ins, dest.addr, 0, tag_ty);
+                let Some(v) = emit_int_const(ctx, ins, tag_ty, discr.val) else {
+                    return false;
+                };
+                let store = crate::dialect::StoreOp::new(ctx, tag_ptr, v);
+                ins.append_op(ctx, &store);
+            } else {
+                let Some(v) = emit_int_const(ctx, ins, dest.ty, discr.val) else {
+                    return false;
+                };
+                let store = crate::dialect::StoreOp::new(ctx, dest.addr, v);
+                ins.append_op(ctx, &store);
+            }
+            true
+        }
         other => {
             diags.push(
                 span,
@@ -459,6 +572,7 @@ fn lower_place(
 ) -> Option<LoweredPlace> {
     let (mut addr, mut ty) = slots.get(&place.local).copied()?;
     let mut slice_len = None;
+    let mut enum_variant = None;
     let mut place_ty = body.local_decl(place.local)?.ty;
 
     for proj in &place.projection {
@@ -509,10 +623,17 @@ fn lower_place(
             }
             ProjectionElem::Field(idx, field_ty) => {
                 let fty = ty_to_type_handle(ctx, *field_ty, span, diags)?;
-                let result_ptr: TypeHandle = PtrType::get(ctx, fty).into();
-                let op = FieldPtrOp::new(ctx, addr, *idx as u32, result_ptr);
-                addr = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
-                ins.append_op(ctx, &op);
+                if let Some(v) = enum_variant {
+                    let s = as_struct(ctx, ty)?;
+                    let data_ty = s.field_ty(1)?;
+                    let data_ptr = emit_fieldptr(ctx, ins, addr, 1, data_ty);
+                    let payload_ty = as_union(ctx, data_ty)?.field_ty(v)?;
+                    let payload_ptr = emit_fieldptr(ctx, ins, data_ptr, v as u32, payload_ty);
+                    addr = emit_fieldptr(ctx, ins, payload_ptr, *idx as u32, fty);
+                    enum_variant = None;
+                } else {
+                    addr = emit_fieldptr(ctx, ins, addr, *idx as u32, fty);
+                }
                 ty = fty;
                 slice_len = None;
                 place_ty = *field_ty;
@@ -574,7 +695,8 @@ fn lower_place(
                 slice_len = None;
                 place_ty = proj.ty(place_ty).ok()?;
             }
-            ProjectionElem::Downcast(_) => {
+            ProjectionElem::Downcast(vidx) => {
+                enum_variant = Some(variant_to_usize(*vidx));
                 place_ty = proj.ty(place_ty).ok()?;
             }
             other => {
@@ -601,6 +723,19 @@ fn emit_usize_const(ctx: &mut Context, ins: &mut OpInserter, v: u64) -> Value {
     let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&const_op, ctx);
     ins.append_op(ctx, &const_op);
     result
+}
+
+fn emit_fieldptr(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    base: Value,
+    idx: u32,
+    elem_ty: TypeHandle,
+) -> Value {
+    let op = FieldPtrOp::new(ctx, base, idx, PtrType::get(ctx, elem_ty).into());
+    let v = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+    ins.append_op(ctx, &op);
+    v
 }
 
 fn emit_int_const(
@@ -722,7 +857,12 @@ fn lower_rvalue(
             CastKind::IntToInt
             | CastKind::FloatToInt
             | CastKind::IntToFloat
-            | CastKind::FloatToFloat,
+            | CastKind::FloatToFloat
+            | CastKind::PtrToPtr
+            | CastKind::Transmute
+            | CastKind::PointerExposeAddress
+            | CastKind::PointerWithExposedProvenance
+            | CastKind::Subtype,
             operand,
             _ty,
         ) => {
@@ -735,15 +875,15 @@ fn lower_rvalue(
         Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::MutToConstPointer), operand, _) => {
             lower_operand(ctx, ins, slots, body, operand, span, diags)
         }
-        Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::Unsize), operand, _) => {
-            lower_unsize(ctx, ins, slots, body, operand, dest_ty, span, diags)
-        }
-        Rvalue::Cast(CastKind::PtrToPtr, operand, _) => {
+        Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::ArrayToPointer), operand, _) => {
             let v = lower_operand(ctx, ins, slots, body, operand, span, diags)?;
             let op = CastOp::new(ctx, dest_ty, v);
             let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
             ins.append_op(ctx, &op);
             Some(result)
+        }
+        Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::Unsize), operand, _) => {
+            lower_unsize(ctx, ins, slots, body, operand, dest_ty, span, diags)
         }
         Rvalue::Cast(kind, ..) => {
             diags.push(span, format!("cast kind `{kind:?}` is not yet supported"));
@@ -752,11 +892,46 @@ fn lower_rvalue(
         Rvalue::Aggregate(kind, operands) => {
             use rustc_public::mir::AggregateKind;
             match kind {
-                AggregateKind::Adt(def, variant_idx, _, _, _)
-                    if def.kind() == AdtKind::Enum =>
-                {
+                AggregateKind::Adt(def, variant_idx, _, _, _) if def.kind() == AdtKind::Enum => {
                     let discr = def.discriminant_for_variant(*variant_idx);
-                    emit_int_const(ctx, ins, dest_ty, discr.val)
+                    if !is_tagged_enum(ctx, dest_ty) {
+                        emit_int_const(ctx, ins, dest_ty, discr.val)
+                    } else {
+                        let tmp = AllocaOp::new(ctx, dest_ty);
+                        let tmp_p = pliron::builtin::op_interfaces::OneResultInterface::get_result(
+                            &tmp, ctx,
+                        );
+                        ins.append_op(ctx, &tmp);
+                        let s = as_struct(ctx, dest_ty)?;
+                        let tag_ty = s.field_ty(0)?;
+                        let tag_ptr = emit_fieldptr(ctx, ins, tmp_p, 0, tag_ty);
+                        let tag_v = emit_int_const(ctx, ins, tag_ty, discr.val)?;
+                        let store = crate::dialect::StoreOp::new(ctx, tag_ptr, tag_v);
+                        ins.append_op(ctx, &store);
+                        let vidx = variant_to_usize(*variant_idx);
+                        if !operands.is_empty() {
+                            let data_ty = s.field_ty(1)?;
+                            let data_ptr = emit_fieldptr(ctx, ins, tmp_p, 1, data_ty);
+                            let payload_ty = as_union(ctx, data_ty)?.field_ty(vidx)?;
+                            let payload_ptr =
+                                emit_fieldptr(ctx, ins, data_ptr, vidx as u32, payload_ty);
+                            for (i, op) in operands.iter().enumerate() {
+                                let fty = as_struct(ctx, payload_ty)
+                                    .and_then(|ps| ps.field_ty(i))
+                                    .unwrap_or(payload_ty);
+                                let fp = emit_fieldptr(ctx, ins, payload_ptr, i as u32, fty);
+                                let val = lower_operand(ctx, ins, slots, body, op, span, diags)?;
+                                let store = crate::dialect::StoreOp::new(ctx, fp, val);
+                                ins.append_op(ctx, &store);
+                            }
+                        }
+                        let load = crate::dialect::LoadOp::new(ctx, tmp_p, dest_ty);
+                        let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(
+                            &load, ctx,
+                        );
+                        ins.append_op(ctx, &load);
+                        Some(result)
+                    }
                 }
                 AggregateKind::Tuple | AggregateKind::Adt(..) | AggregateKind::Array(_) => {
                     let mut fields = Vec::with_capacity(operands.len());
@@ -780,10 +955,16 @@ fn lower_rvalue(
         }
         Rvalue::Discriminant(place) => {
             let p = lower_place(ctx, ins, slots, body, place, span, diags)?;
-            let load = crate::dialect::LoadOp::new(ctx, p.addr, p.ty);
+            let (addr, loaded_ty) = if is_tagged_enum(ctx, p.ty) {
+                let tag_ty = as_struct(ctx, p.ty)?.field_ty(0)?;
+                (emit_fieldptr(ctx, ins, p.addr, 0, tag_ty), tag_ty)
+            } else {
+                (p.addr, p.ty)
+            };
+            let load = crate::dialect::LoadOp::new(ctx, addr, loaded_ty);
             let v = pliron::builtin::op_interfaces::OneResultInterface::get_result(&load, ctx);
             ins.append_op(ctx, &load);
-            if p.ty == dest_ty {
+            if loaded_ty == dest_ty {
                 Some(v)
             } else {
                 let op = CastOp::new(ctx, dest_ty, v);
@@ -962,7 +1143,11 @@ fn lower_const(
     let ty = c.ty();
     match ty.kind() {
         TyKind::RigidTy(RigidTy::Float(ft @ (FloatTy::F32 | FloatTy::F64))) => {
-            let bits_width = if matches!(ft, FloatTy::F32) { 32u32 } else { 64u32 };
+            let bits_width = if matches!(ft, FloatTy::F32) {
+                32u32
+            } else {
+                64u32
+            };
             let bits = match c.const_.kind() {
                 ConstantKind::Allocated(alloc) => {
                     let bytes = match alloc.raw_bytes() {
@@ -984,8 +1169,7 @@ fn lower_const(
             let attr = IntegerAttr::new(int_ty, APInt::from_u128(bits, bw(bits_width as usize)));
             let result_ty = ty_to_type_handle(ctx, ty, span, diags)?;
             let op = FloatConstOp::new(ctx, attr, result_ty);
-            let result =
-                pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+            let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
             ins.append_op(ctx, &op);
             Some(result)
         }
@@ -1041,6 +1225,27 @@ fn lower_const(
             ins.append_op(ctx, &const_op);
             Some(result)
         }
+        TyKind::RigidTy(RigidTy::Ref(_, inner, _)) if is_str_or_byte_slice(inner) => {
+            let bytes = match c.const_.kind() {
+                ConstantKind::Allocated(alloc) => match allocated_pointee_bytes(&alloc) {
+                    Some(b) => b,
+                    None => {
+                        diags.push(span, "string constant bytes could not be read");
+                        return None;
+                    }
+                },
+                ConstantKind::ZeroSized => Vec::new(),
+                _ => {
+                    diags.push(span, "unsupported string constant kind");
+                    return None;
+                }
+            };
+            let result_ty = ty_to_type_handle(ctx, ty, span, diags)?;
+            let op = StrConstOp::new(ctx, bytes, result_ty);
+            let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+            ins.append_op(ctx, &op);
+            Some(result)
+        }
         other => {
             diags.push(
                 span,
@@ -1049,6 +1254,29 @@ fn lower_const(
             None
         }
     }
+}
+
+fn is_str_or_byte_slice(inner: Ty) -> bool {
+    match inner.kind() {
+        TyKind::RigidTy(RigidTy::Str) => true,
+        TyKind::RigidTy(RigidTy::Slice(elem)) => {
+            matches!(
+                elem.kind(),
+                TyKind::RigidTy(RigidTy::Uint(rustc_public::ty::UintTy::U8))
+            )
+        }
+        _ => false,
+    }
+}
+
+fn allocated_pointee_bytes(alloc: &rustc_public::ty::Allocation) -> Option<Vec<u8>> {
+    if let Some((_, rustc_public::ty::Prov(id))) = alloc.provenance.ptrs.first() {
+        return match GlobalAlloc::from(*id) {
+            GlobalAlloc::Memory(inner) => inner.raw_bytes().ok(),
+            _ => None,
+        };
+    }
+    alloc.raw_bytes().ok()
 }
 
 fn read_float_bits(
