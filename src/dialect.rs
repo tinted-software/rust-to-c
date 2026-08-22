@@ -7,18 +7,18 @@
 
 use pliron::{
     basic_block::BasicBlock,
-    builtin::attributes::{IdentifierAttr, IntegerAttr, TypeAttr, VecAttr},
+    builtin::attributes::{BoolAttr, IdentifierAttr, IntegerAttr, TypeAttr, VecAttr},
     context::{Context, Ptr},
     derive::{pliron_attr, pliron_op, pliron_type},
+    identifier::Identifier,
     op::Op,
     operation::Operation,
     r#type::{Type, TypeHandle, TypedHandle},
     value::Value,
 };
 
-/// A pointer to a stack slot holding a value of `elem_type`. Used only as the
-/// result type of [`AllocaOp`] and the operand type of [`LoadOp`]/[`StoreOp`];
-/// the `rc` dialect never models heap pointers, references, or raw-pointer casts.
+/// A pointer to a value of `elem_type`. Used for stack slots ([`AllocaOp`]),
+/// Rust references / raw pointers, and the result of [`FieldPtrOp`]/[`IdxPtrOp`].
 #[pliron_type(name = "rc.ptr", format = "`*` $0", verifier = "succ")]
 #[derive(Hash, PartialEq, Eq, Debug, Clone)]
 pub struct PtrType(TypeHandle);
@@ -30,6 +30,78 @@ impl PtrType {
 
     pub fn elem_type(&self) -> TypeHandle {
         self.0
+    }
+}
+
+/// A C-like product type: a named Rust struct or a tuple (fields `_0`, `_1`, …).
+/// Also used for fat pointers (`ptr` + `len`) and as the wrapper around arrays.
+#[pliron_type(
+    name = "rc.struct",
+    format = "$name ` {` vec($field_names, CharSpace(`,`)) ` : ` vec($field_tys, CharSpace(`,`)) `}`",
+    verifier = "succ"
+)]
+#[derive(Hash, PartialEq, Eq, Debug, Clone)]
+pub struct StructType {
+    name: Identifier,
+    field_names: Vec<Identifier>,
+    field_tys: Vec<TypeHandle>,
+}
+
+impl StructType {
+    pub fn get(
+        ctx: &Context,
+        name: Identifier,
+        fields: Vec<(Identifier, TypeHandle)>,
+    ) -> TypedHandle<Self> {
+        let (field_names, field_tys): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
+        Self::instantiate(
+            StructType {
+                name,
+                field_names,
+                field_tys,
+            },
+            ctx,
+        )
+    }
+
+    pub fn name(&self) -> &Identifier {
+        &self.name
+    }
+
+    pub fn fields(&self) -> impl Iterator<Item = (&Identifier, TypeHandle)> {
+        self.field_names.iter().zip(self.field_tys.iter().copied())
+    }
+
+    pub fn field_ty(&self, index: usize) -> Option<TypeHandle> {
+        self.field_tys.get(index).copied()
+    }
+
+    pub fn field_name(&self, index: usize) -> Option<&Identifier> {
+        self.field_names.get(index)
+    }
+}
+
+/// A fixed-length array `[T; N]`, emitted as a C struct wrapping `T e[N]` so
+/// the value can be assigned and passed by value.
+#[pliron_type(
+    name = "rc.array",
+    generate_get = true,
+    format = "`[` $len ` x ` $elem `]`",
+    verifier = "succ"
+)]
+#[derive(Hash, PartialEq, Eq, Debug, Clone)]
+pub struct ArrayType {
+    elem: TypeHandle,
+    len: u64,
+}
+
+impl ArrayType {
+    pub fn elem_type(&self) -> TypeHandle {
+        self.elem
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
     }
 }
 
@@ -105,6 +177,136 @@ impl StoreOp {
             0,
         );
         StoreOp { op }
+    }
+}
+
+/// Pointer to field `field` of the struct (or array wrapper) pointed to by `$0`.
+#[pliron_op(
+    name = "rc.fieldptr",
+    format = "$0 `[` attr($field, $IntegerAttr) `]` ` : ` type($0)",
+    interfaces = [pliron::builtin::op_interfaces::OneOpdInterface, pliron::builtin::op_interfaces::OneResultInterface],
+    attributes = (field: IntegerAttr),
+    verifier = "succ",
+)]
+pub struct FieldPtrOp;
+
+impl FieldPtrOp {
+    pub fn new(ctx: &mut Context, base: Value, field: u32, result_ty: TypeHandle) -> Self {
+        let idx_ty = pliron::builtin::types::IntegerType::get(
+            ctx,
+            32,
+            pliron::builtin::types::Signedness::Unsigned,
+        );
+        let field_attr = IntegerAttr::new(
+            idx_ty,
+            pliron::utils::apint::APInt::from_u128(field as u128, pliron::utils::apint::bw(32)),
+        );
+        let op = Operation::new(
+            ctx,
+            Self::get_concrete_op_info(),
+            vec![result_ty],
+            vec![base],
+            vec![],
+            0,
+        );
+        let op = FieldPtrOp { op };
+        op.set_attr_field(ctx, field_attr);
+        op
+    }
+
+    pub fn field_index(&self, ctx: &Context) -> u32 {
+        self.get_attr_field(ctx)
+            .expect("rc.fieldptr must carry a field attribute")
+            .value()
+            .to_u64() as u32
+    }
+}
+
+/// Pointer to element `$1` of the array/slice pointed to by `$0`.
+#[pliron_op(
+    name = "rc.idxptr",
+    format = "$0 `[` $1 `]` ` : ` type($0)",
+    interfaces = [pliron::builtin::op_interfaces::NOpdsInterface<2>, pliron::builtin::op_interfaces::OneResultInterface],
+    verifier = "succ",
+)]
+pub struct IdxPtrOp;
+
+impl IdxPtrOp {
+    pub fn new(ctx: &mut Context, base: Value, index: Value, result_ty: TypeHandle) -> Self {
+        let op = Operation::new(
+            ctx,
+            Self::get_concrete_op_info(),
+            vec![result_ty],
+            vec![base, index],
+            vec![],
+            0,
+        );
+        IdxPtrOp { op }
+    }
+}
+
+/// Builds a struct/tuple/array/fat-pointer value from its fields (in order).
+#[pliron_op(
+    name = "rc.aggregate",
+    format = "`{` operands(CharSpace(`,`)) `}` ` : ` type($0)",
+    interfaces = [pliron::builtin::op_interfaces::OneResultInterface],
+    verifier = "succ",
+)]
+pub struct AggregateOp;
+
+impl AggregateOp {
+    pub fn new(ctx: &mut Context, fields: Vec<Value>, result_ty: TypeHandle) -> Self {
+        let op = Operation::new(
+            ctx,
+            Self::get_concrete_op_info(),
+            vec![result_ty],
+            fields,
+            vec![],
+            0,
+        );
+        AggregateOp { op }
+    }
+}
+
+/// Extracts field `field` from a struct/tuple/fat-pointer value.
+#[pliron_op(
+    name = "rc.extract",
+    format = "$0 `[` attr($extract_field, $IntegerAttr) `]` ` : ` type($0)",
+    interfaces = [pliron::builtin::op_interfaces::OneOpdInterface, pliron::builtin::op_interfaces::OneResultInterface],
+    attributes = (extract_field: IntegerAttr),
+    verifier = "succ",
+)]
+pub struct ExtractOp;
+
+impl ExtractOp {
+    pub fn new(ctx: &mut Context, value: Value, field: u32, result_ty: TypeHandle) -> Self {
+        let idx_ty = pliron::builtin::types::IntegerType::get(
+            ctx,
+            32,
+            pliron::builtin::types::Signedness::Unsigned,
+        );
+        let field_attr = IntegerAttr::new(
+            idx_ty,
+            pliron::utils::apint::APInt::from_u128(field as u128, pliron::utils::apint::bw(32)),
+        );
+        let op = Operation::new(
+            ctx,
+            Self::get_concrete_op_info(),
+            vec![result_ty],
+            vec![value],
+            vec![],
+            0,
+        );
+        let op = ExtractOp { op };
+        op.set_attr_extract_field(ctx, field_attr);
+        op
+    }
+
+    pub fn field_index(&self, ctx: &Context) -> u32 {
+        self.get_attr_extract_field(ctx)
+            .expect("rc.extract must carry a field attribute")
+            .value()
+            .to_u64() as u32
     }
 }
 
@@ -192,6 +394,44 @@ impl BinOp {
         *self
             .get_attr_kind(ctx)
             .expect("rc.binop must carry a kind attribute")
+    }
+}
+
+/// Overflow-checked arithmetic yielding a `(T, bool)` struct: wrapping result + overflow flag.
+#[pliron_op(
+    name = "rc.checked_binop",
+    format = "$0 ` `attr($checked_kind, $BinOpKind) ` ` $1 ` : ` type($0)",
+    interfaces = [pliron::builtin::op_interfaces::NOpdsInterface<2>, pliron::builtin::op_interfaces::OneResultInterface],
+    attributes = (checked_kind: BinOpKind),
+    verifier = "succ",
+)]
+pub struct CheckedBinOp;
+
+impl CheckedBinOp {
+    pub fn new(
+        ctx: &mut Context,
+        kind: BinOpKind,
+        result_ty: TypeHandle,
+        lhs: Value,
+        rhs: Value,
+    ) -> Self {
+        let op = Operation::new(
+            ctx,
+            Self::get_concrete_op_info(),
+            vec![result_ty],
+            vec![lhs, rhs],
+            vec![],
+            0,
+        );
+        let op = CheckedBinOp { op };
+        op.set_attr_checked_kind(ctx, kind);
+        op
+    }
+
+    pub fn kind(&self, ctx: &Context) -> BinOpKind {
+        *self
+            .get_attr_checked_kind(ctx)
+            .expect("rc.checked_binop must carry a kind attribute")
     }
 }
 
@@ -447,6 +687,48 @@ impl ReturnOp {
             0,
         );
         ReturnOp { op }
+    }
+}
+
+/// Runtime assertion (`TerminatorKind::Assert`): continue to the successor if
+/// `cond == expected`, otherwise abort.
+#[pliron_op(
+    name = "rc.assert",
+    format = "$0 ` expected ` attr($expected, $BoolAttr)",
+    interfaces = [
+        pliron::builtin::op_interfaces::IsTerminatorInterface,
+        pliron::builtin::op_interfaces::OneOpdInterface,
+        pliron::builtin::op_interfaces::NResultsInterface<0>
+    ],
+    attributes = (expected: BoolAttr),
+    verifier = "succ",
+)]
+pub struct AssertOp;
+
+impl AssertOp {
+    pub fn new(ctx: &mut Context, cond: Value, expected: bool, dest: Ptr<BasicBlock>) -> Self {
+        let op = Operation::new(
+            ctx,
+            Self::get_concrete_op_info(),
+            vec![],
+            vec![cond],
+            vec![dest],
+            0,
+        );
+        let op = AssertOp { op };
+        op.set_attr_expected(ctx, BoolAttr::new(expected));
+        op
+    }
+
+    pub fn expected(&self, ctx: &Context) -> bool {
+        self.get_attr_expected(ctx)
+            .expect("rc.assert must carry an expected attribute")
+            .clone()
+            .into()
+    }
+
+    pub fn dest(&self, ctx: &Context) -> Ptr<BasicBlock> {
+        self.get_operation().deref(ctx).get_successor(0)
     }
 }
 

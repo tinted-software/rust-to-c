@@ -1,4 +1,4 @@
 pub fn compute() -> i32 {
-    let s: &str = "hello";
-    s.len() as i32
+    let x: f32 = 1.5;
+    x as i32
 }

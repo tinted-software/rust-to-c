@@ -7,8 +7,9 @@
 
 use crate::diagnostics::Diagnostics;
 use crate::dialect::{
-    AllocaOp, BinOp, BinOpKind, BranchOp, CallOp, CastOp, CondBranchOp, ConstOp, NegOp, NotOp,
-    ReturnOp, SwitchOp, UnreachableOp,
+    AggregateOp, AllocaOp, ArrayType, AssertOp, BinOp, BinOpKind, BranchOp, CallOp, CastOp,
+    CheckedBinOp, CondBranchOp, ConstOp, ExtractOp, FieldPtrOp, IdxPtrOp, NegOp, NotOp, PtrType,
+    ReturnOp, StructType, SwitchOp, UnreachableOp,
 };
 use pliron::{
     basic_block::BasicBlock,
@@ -18,20 +19,25 @@ use pliron::{
         types::{FunctionType, IntegerType, Signedness},
     },
     context::{Context, Ptr},
+    identifier::Identifier,
     irbuild::{
         inserter::{IRInserter, Inserter},
         listener::DummyListener,
     },
-    r#type::TypeHandle,
+    r#type::{TypeHandle, Typed},
     utils::apint::{APInt, bw},
     value::Value,
 };
+use rustc_public::CrateDef;
+use rustc_public::CrateDefType;
 use rustc_public::mir::mono::Instance;
 use rustc_public::mir::{
     BasicBlockIdx, BinOp as MirBinOp, Body, CastKind, ConstOperand, Local, Operand as MirOperand,
-    Place, Rvalue, StatementKind, Terminator, TerminatorKind, UnOp as MirUnOp,
+    Place, PointerCoercion, ProjectionElem, Rvalue, StatementKind, Terminator, TerminatorKind,
+    UnOp as MirUnOp,
 };
-use rustc_public::ty::{ConstantKind, RigidTy, Ty, TyKind};
+use rustc_public::target::MachineInfo;
+use rustc_public::ty::{AdtKind, ConstantKind, RigidTy, Ty, TyKind};
 use std::collections::HashMap;
 
 type OpInserter = IRInserter<DummyListener>;
@@ -41,6 +47,13 @@ type OpInserter = IRInserter<DummyListener>;
 pub struct Lowered {
     pub func_op: FuncOp,
     pub callees: Vec<Instance>,
+}
+
+struct LoweredPlace {
+    addr: Value,
+    ty: TypeHandle,
+    /// Length of an unsized slice place, if this address is the slice's data pointer.
+    slice_len: Option<Value>,
 }
 
 pub fn lower_function(
@@ -101,9 +114,9 @@ pub fn lower_function(
             continue;
         }
         if matches!(decl.ty.kind(), TyKind::RigidTy(RigidTy::Never)) {
-            // Only ever the destination place of a diverging call, which this
-            // milestone rejects outright (see the `Call` terminator arm); the
-            // value is never actually produced or observed.
+            continue;
+        }
+        if matches!(decl.ty.kind(), TyKind::RigidTy(RigidTy::Tuple(fs)) if fs.is_empty()) {
             continue;
         }
         let Some(ty) = ty_to_type_handle(ctx, decl.ty, decl.span, diags) else {
@@ -116,7 +129,6 @@ pub fn lower_function(
         slots.insert(idx, (slot, ty));
     }
     if unsupported {
-        // At least one local had an unsupported type; diagnostics already pushed.
         return None;
     }
     for (arg_idx, local_idx) in (1..=body.arg_locals().len()).enumerate() {
@@ -129,11 +141,7 @@ pub fn lower_function(
     let mut ok = true;
     for (bb_idx, bb) in body.blocks.iter().enumerate() {
         let block = blocks[bb_idx];
-        let mut ins = if bb_idx == 0 {
-            OpInserter::new_at_block_end(block)
-        } else {
-            OpInserter::new_at_block_end(block)
-        };
+        let mut ins = OpInserter::new_at_block_end(block);
         for stmt in &bb.statements {
             if !lower_statement(ctx, &mut ins, &slots, &body, stmt, diags) {
                 ok = false;
@@ -159,6 +167,68 @@ pub fn lower_function(
     Some(Lowered { func_op, callees })
 }
 
+fn pointer_bits() -> u32 {
+    MachineInfo::target_pointer_width().bits() as u32
+}
+
+fn usize_ty(ctx: &Context) -> TypeHandle {
+    IntegerType::get(ctx, pointer_bits(), Signedness::Unsigned).into()
+}
+
+fn as_struct(ctx: &Context, ty: TypeHandle) -> Option<StructType> {
+    ty.deref(ctx).downcast_ref::<StructType>().cloned()
+}
+
+fn as_array(ctx: &Context, ty: TypeHandle) -> Option<ArrayType> {
+    ty.deref(ctx).downcast_ref::<ArrayType>().cloned()
+}
+
+fn as_ptr_elem(ctx: &Context, ty: TypeHandle) -> Option<TypeHandle> {
+    ty.deref(ctx)
+        .downcast_ref::<PtrType>()
+        .map(|p| p.elem_type())
+}
+
+fn ident(s: &str) -> Identifier {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() || out.as_bytes()[0].is_ascii_digit() {
+        out = format!("rc_{out}");
+    }
+    out.try_into()
+        .unwrap_or_else(|_| "rc_ty".try_into().expect("fallback identifier is valid"))
+}
+
+fn ty_c_tag(ctx: &Context, ty: TypeHandle) -> String {
+    let t = ty.deref(ctx);
+    if let Some(int_ty) = t.downcast_ref::<IntegerType>() {
+        if int_ty.width() == 1 {
+            return "bool".into();
+        }
+        let prefix = match int_ty.signedness() {
+            Signedness::Unsigned => "uint",
+            _ => "int",
+        };
+        return format!("{prefix}{}_t", int_ty.width());
+    }
+    if let Some(p) = t.downcast_ref::<PtrType>() {
+        return format!("ptr_{}", ty_c_tag(ctx, p.elem_type()));
+    }
+    if let Some(s) = t.downcast_ref::<StructType>() {
+        return s.name().to_string();
+    }
+    if let Some(a) = t.downcast_ref::<ArrayType>() {
+        return format!("arr_{}_{}", ty_c_tag(ctx, a.elem_type()), a.len());
+    }
+    "ty".into()
+}
+
 fn ty_to_type_handle(
     ctx: &mut Context,
     ty: Ty,
@@ -175,14 +245,134 @@ fn ty_to_type_handle(
         TyKind::RigidTy(RigidTy::Uint(uint_ty)) => Some(
             IntegerType::get(ctx, (uint_ty.num_bytes() * 8) as u32, Signedness::Unsigned).into(),
         ),
+        TyKind::RigidTy(RigidTy::Tuple(fields)) if fields.is_empty() => {
+            diags.push(span, "the unit type `()` as a value is not yet supported");
+            None
+        }
+        TyKind::RigidTy(RigidTy::Tuple(fields)) => {
+            let mut field_tys = Vec::with_capacity(fields.len());
+            for f in &fields {
+                field_tys.push(ty_to_type_handle(ctx, *f, span, diags)?);
+            }
+            let mut tag = String::from("rc_tup");
+            for f in &field_tys {
+                tag.push('_');
+                tag.push_str(&ty_c_tag(ctx, *f));
+            }
+            let name = ident(&tag);
+            let fields: Vec<(Identifier, TypeHandle)> = field_tys
+                .into_iter()
+                .enumerate()
+                .map(|(i, ty)| (ident(&format!("_{i}")), ty))
+                .collect();
+            Some(StructType::get(ctx, name, fields).into())
+        }
+        TyKind::RigidTy(RigidTy::Adt(def, args)) => match def.kind() {
+            AdtKind::Struct => {
+                let variant = def.variants().into_iter().next()?;
+                let rust_fields = variant.fields();
+                let mut field_tys = Vec::with_capacity(rust_fields.len());
+                let mut field_names = Vec::with_capacity(rust_fields.len());
+                for (i, f) in rust_fields.iter().enumerate() {
+                    field_tys.push(ty_to_type_handle(ctx, f.ty_with_args(&args), span, diags)?);
+                    let n = f.name.clone();
+                    field_names.push(if n.is_empty() {
+                        ident(&format!("_{i}"))
+                    } else {
+                        ident(&n)
+                    });
+                }
+                let mut tag = format!("rc_s_{}", def.trimmed_name());
+                for f in &field_tys {
+                    tag.push('_');
+                    tag.push_str(&ty_c_tag(ctx, *f));
+                }
+                let name = ident(&tag);
+                let fields: Vec<(Identifier, TypeHandle)> =
+                    field_names.into_iter().zip(field_tys).collect();
+                Some(StructType::get(ctx, name, fields).into())
+            }
+            other => {
+                diags.push(
+                    span,
+                    format!(
+                        "ADT kind `{other:?}` is not yet supported: only structs are supported"
+                    ),
+                );
+                None
+            }
+        },
+        TyKind::RigidTy(RigidTy::Array(elem, len)) => {
+            let elem_ty = ty_to_type_handle(ctx, elem, span, diags)?;
+            let n = match len.eval_target_usize() {
+                Ok(n) => n,
+                Err(_) => {
+                    diags.push(span, "array length could not be evaluated");
+                    return None;
+                }
+            };
+            Some(ArrayType::get(ctx, elem_ty, n).into())
+        }
+        TyKind::RigidTy(RigidTy::Slice(elem)) => slice_struct(ctx, elem, span, diags),
+        TyKind::RigidTy(RigidTy::Ref(_, inner, _)) | TyKind::RigidTy(RigidTy::RawPtr(inner, _)) => {
+            match inner.kind() {
+                TyKind::RigidTy(RigidTy::Str) => {
+                    let elem_ty: TypeHandle = IntegerType::get(ctx, 8, Signedness::Unsigned).into();
+                    fat_slice_ty(ctx, elem_ty)
+                }
+                TyKind::RigidTy(RigidTy::Slice(elem)) => {
+                    let elem_ty = ty_to_type_handle(ctx, elem, span, diags)?;
+                    fat_slice_ty(ctx, elem_ty)
+                }
+                _ => {
+                    let inner_ty = ty_to_type_handle(ctx, inner, span, diags)?;
+                    Some(PtrType::get(ctx, inner_ty).into())
+                }
+            }
+        }
         other => {
             diags.push(
                 span,
-                format!("unsupported type `{other:?}` is not yet supported: only integers and bool are supported"),
+                format!("unsupported type `{other:?}` is not yet supported"),
             );
             None
         }
     }
+}
+
+fn fat_slice_ty(ctx: &Context, elem_ty: TypeHandle) -> Option<TypeHandle> {
+    let ptr_ty: TypeHandle = PtrType::get(ctx, elem_ty).into();
+    let len_ty = usize_ty(ctx);
+    let name = ident(&format!("rc_slice_{}", ty_c_tag(ctx, elem_ty)));
+    Some(
+        StructType::get(
+            ctx,
+            name,
+            vec![(ident("ptr"), ptr_ty), (ident("len"), len_ty)],
+        )
+        .into(),
+    )
+}
+
+fn slice_struct(
+    ctx: &mut Context,
+    elem: Ty,
+    span: rustc_public::ty::Span,
+    diags: &mut Diagnostics,
+) -> Option<TypeHandle> {
+    let elem_ty = ty_to_type_handle(ctx, elem, span, diags)?;
+    fat_slice_ty(ctx, elem_ty)
+}
+
+fn is_fat_slice_ty(ctx: &Context, ty: TypeHandle) -> bool {
+    let Some(s) = as_struct(ctx, ty) else {
+        return false;
+    };
+    if s.field_name(1).is_none() || s.field_name(0).is_none() {
+        return false;
+    }
+    as_ptr_elem(ctx, s.field_ty(0).unwrap()).is_some()
+        && s.field_name(0).map(|n| n.to_string()) == Some("ptr".into())
 }
 
 fn lower_statement(
@@ -204,14 +394,22 @@ fn lower_statement(
         | StatementKind::Coverage(_)
         | StatementKind::ConstEvalCounter => true,
         StatementKind::Assign(place, rvalue) => {
-            let Some((dest_slot, dest_ty)) = place_slot(place, slots, span, diags) else {
+            if matches!(
+                place.ty(body.locals()).ok().map(|t| t.kind()),
+                Some(TyKind::RigidTy(RigidTy::Tuple(fs))) if fs.is_empty()
+            ) {
+                // Assigning `()`: evaluate rvalue only if it has side effects (calls
+                // are terminators), so a unit rvalue can be ignored.
+                return true;
+            }
+            let Some(dest) = lower_place(ctx, ins, slots, body, place, span, diags) else {
                 return false;
             };
-            let Some(value) = lower_rvalue(ctx, ins, slots, body, rvalue, dest_ty, span, diags)
+            let Some(value) = lower_rvalue(ctx, ins, slots, body, rvalue, dest.ty, span, diags)
             else {
                 return false;
             };
-            let store = crate::dialect::StoreOp::new(ctx, dest_slot, value);
+            let store = crate::dialect::StoreOp::new(ctx, dest.addr, value);
             ins.append_op(ctx, &store);
             true
         }
@@ -225,20 +423,165 @@ fn lower_statement(
     }
 }
 
-fn place_slot(
-    place: &Place,
+fn lower_place(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
     slots: &HashMap<Local, (Value, TypeHandle)>,
+    body: &Body,
+    place: &Place,
     span: rustc_public::ty::Span,
     diags: &mut Diagnostics,
-) -> Option<(Value, TypeHandle)> {
-    if !place.projection.is_empty() {
-        diags.push(
-            span,
-            "projections (fields, derefs, indexing) are not yet supported",
-        );
-        return None;
+) -> Option<LoweredPlace> {
+    let (mut addr, mut ty) = slots.get(&place.local).copied()?;
+    let mut slice_len = None;
+    let mut place_ty = body.local_decl(place.local)?.ty;
+
+    for proj in &place.projection {
+        match proj {
+            ProjectionElem::Deref => {
+                if is_fat_slice_ty(ctx, ty) {
+                    let s = as_struct(ctx, ty)?;
+                    let ptr_ty = s.field_ty(0)?;
+                    let len_field_ty = s.field_ty(1)?;
+                    let data_ty = as_ptr_elem(ctx, ptr_ty)?;
+                    let ptr_field = FieldPtrOp::new(ctx, addr, 0, PtrType::get(ctx, ptr_ty).into());
+                    let ptr_field_v =
+                        pliron::builtin::op_interfaces::OneResultInterface::get_result(
+                            &ptr_field, ctx,
+                        );
+                    ins.append_op(ctx, &ptr_field);
+                    let len_field =
+                        FieldPtrOp::new(ctx, addr, 1, PtrType::get(ctx, len_field_ty).into());
+                    let len_field_v =
+                        pliron::builtin::op_interfaces::OneResultInterface::get_result(
+                            &len_field, ctx,
+                        );
+                    ins.append_op(ctx, &len_field);
+                    let load_ptr = crate::dialect::LoadOp::new(ctx, ptr_field_v, ptr_ty);
+                    addr = pliron::builtin::op_interfaces::OneResultInterface::get_result(
+                        &load_ptr, ctx,
+                    );
+                    ins.append_op(ctx, &load_ptr);
+                    let load_len = crate::dialect::LoadOp::new(ctx, len_field_v, len_field_ty);
+                    let len_v = pliron::builtin::op_interfaces::OneResultInterface::get_result(
+                        &load_len, ctx,
+                    );
+                    ins.append_op(ctx, &load_len);
+                    slice_len = Some(len_v);
+                    ty = data_ty;
+                } else if let Some(pointee) = as_ptr_elem(ctx, ty) {
+                    let load = crate::dialect::LoadOp::new(ctx, addr, ty);
+                    addr =
+                        pliron::builtin::op_interfaces::OneResultInterface::get_result(&load, ctx);
+                    ins.append_op(ctx, &load);
+                    ty = pointee;
+                    slice_len = None;
+                } else {
+                    diags.push(span, "deref of a non-pointer place is not yet supported");
+                    return None;
+                }
+                place_ty = proj.ty(place_ty).ok()?;
+            }
+            ProjectionElem::Field(idx, field_ty) => {
+                let fty = ty_to_type_handle(ctx, *field_ty, span, diags)?;
+                let result_ptr: TypeHandle = PtrType::get(ctx, fty).into();
+                let op = FieldPtrOp::new(ctx, addr, *idx as u32, result_ptr);
+                addr = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+                ins.append_op(ctx, &op);
+                ty = fty;
+                slice_len = None;
+                place_ty = *field_ty;
+            }
+            ProjectionElem::Index(local) => {
+                let (idx_slot, idx_ty) = slots.get(local).copied()?;
+                let load = crate::dialect::LoadOp::new(ctx, idx_slot, idx_ty);
+                let index =
+                    pliron::builtin::op_interfaces::OneResultInterface::get_result(&load, ctx);
+                ins.append_op(ctx, &load);
+                let elem_ty = as_array(ctx, ty).map(|a| a.elem_type()).unwrap_or(ty);
+                let result_ptr: TypeHandle = PtrType::get(ctx, elem_ty).into();
+                let op = IdxPtrOp::new(ctx, addr, index, result_ptr);
+                addr = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+                ins.append_op(ctx, &op);
+                ty = elem_ty;
+                slice_len = None;
+                place_ty = proj.ty(place_ty).ok()?;
+            }
+            ProjectionElem::ConstantIndex {
+                offset,
+                from_end,
+                min_length: _,
+            } => {
+                let elem_ty = as_array(ctx, ty).map(|a| a.elem_type()).unwrap_or(ty);
+                let mut off = *offset;
+                if *from_end {
+                    if let Some(a) = as_array(ctx, ty) {
+                        off = a.len().saturating_sub(*offset);
+                    } else if let Some(len) = slice_len {
+                        let c = emit_usize_const(ctx, ins, *offset);
+                        let usize_t = usize_ty(ctx);
+                        let sub = BinOp::new(ctx, BinOpKind::Sub, usize_t, len, c);
+                        let index = pliron::builtin::op_interfaces::OneResultInterface::get_result(
+                            &sub, ctx,
+                        );
+                        ins.append_op(ctx, &sub);
+                        let result_ptr: TypeHandle = PtrType::get(ctx, elem_ty).into();
+                        let op = IdxPtrOp::new(ctx, addr, index, result_ptr);
+                        addr = pliron::builtin::op_interfaces::OneResultInterface::get_result(
+                            &op, ctx,
+                        );
+                        ins.append_op(ctx, &op);
+                        ty = elem_ty;
+                        slice_len = None;
+                        place_ty = proj.ty(place_ty).ok()?;
+                        continue;
+                    } else {
+                        diags.push(span, "from-end constant index requires an array or slice");
+                        return None;
+                    }
+                }
+                let index = emit_usize_const(ctx, ins, off);
+                let result_ptr: TypeHandle = PtrType::get(ctx, elem_ty).into();
+                let op = IdxPtrOp::new(ctx, addr, index, result_ptr);
+                addr = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+                ins.append_op(ctx, &op);
+                ty = elem_ty;
+                slice_len = None;
+                place_ty = proj.ty(place_ty).ok()?;
+            }
+            other => {
+                diags.push(
+                    span,
+                    format!("place projection `{other:?}` is not yet supported"),
+                );
+                return None;
+            }
+        }
     }
-    slots.get(&place.local).copied()
+    Some(LoweredPlace {
+        addr,
+        ty,
+        slice_len,
+    })
+}
+
+fn emit_usize_const(ctx: &mut Context, ins: &mut OpInserter, v: u64) -> Value {
+    let width = pointer_bits();
+    let int_ty = IntegerType::get(ctx, width, Signedness::Unsigned);
+    let attr = IntegerAttr::new(int_ty, APInt::from_u128(v as u128, bw(width as usize)));
+    let const_op = ConstOp::new(ctx, attr);
+    let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&const_op, ctx);
+    ins.append_op(ctx, &const_op);
+    result
+}
+
+fn emit_bool_const(ctx: &mut Context, ins: &mut OpInserter, v: bool) -> Value {
+    let int_ty = IntegerType::get(ctx, 1, Signedness::Signless);
+    let attr = IntegerAttr::new(int_ty, APInt::from_u128(v as u128, bw(1)));
+    let const_op = ConstOp::new(ctx, attr);
+    let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&const_op, ctx);
+    ins.append_op(ctx, &const_op);
+    result
 }
 
 fn lower_rvalue(
@@ -253,6 +596,30 @@ fn lower_rvalue(
 ) -> Option<Value> {
     match rvalue {
         Rvalue::Use(operand, _) => lower_operand(ctx, ins, slots, body, operand, span, diags),
+        Rvalue::CopyForDeref(place) => {
+            let p = lower_place(ctx, ins, slots, body, place, span, diags)?;
+            let load = crate::dialect::LoadOp::new(ctx, p.addr, p.ty);
+            let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&load, ctx);
+            ins.append_op(ctx, &load);
+            Some(result)
+        }
+        Rvalue::Ref(_, _, place) | Rvalue::AddressOf(_, place) => {
+            lower_ref(ctx, ins, slots, body, place, dest_ty, span, diags)
+        }
+        Rvalue::Len(place) => {
+            let p = lower_place(ctx, ins, slots, body, place, span, diags)?;
+            if let Some(len) = p.slice_len {
+                return Some(len);
+            }
+            if let Some(a) = as_array(ctx, p.ty) {
+                return Some(emit_usize_const(ctx, ins, a.len()));
+            }
+            diags.push(
+                span,
+                "`Len` of a non-array/slice place is not yet supported",
+            );
+            None
+        }
         Rvalue::BinaryOp(op, lhs, rhs) => {
             let lhs_v = lower_operand(ctx, ins, slots, body, lhs, span, diags)?;
             let rhs_v = lower_operand(ctx, ins, slots, body, rhs, span, diags)?;
@@ -262,12 +629,14 @@ fn lower_rvalue(
             ins.append_op(ctx, &op);
             Some(result)
         }
-        Rvalue::CheckedBinaryOp(..) => {
-            diags.push(
-                span,
-                "overflow-checked arithmetic requires tuple support (not yet implemented)",
-            );
-            None
+        Rvalue::CheckedBinaryOp(op, lhs, rhs) => {
+            let lhs_v = lower_operand(ctx, ins, slots, body, lhs, span, diags)?;
+            let rhs_v = lower_operand(ctx, ins, slots, body, rhs, span, diags)?;
+            let kind = binop_kind(*op, span, diags)?;
+            let op = CheckedBinOp::new(ctx, kind, dest_ty, lhs_v, rhs_v);
+            let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+            ins.append_op(ctx, &op);
+            Some(result)
         }
         Rvalue::UnaryOp(op, operand) => {
             let v = lower_operand(ctx, ins, slots, body, operand, span, diags)?;
@@ -287,8 +656,18 @@ fn lower_rvalue(
                     Some(result)
                 }
                 MirUnOp::PtrMetadata => {
-                    diags.push(span, "`PtrMetadata` is not yet supported");
-                    None
+                    let fat_ty = v.get_type(ctx);
+                    if !is_fat_slice_ty(ctx, fat_ty) {
+                        diags.push(span, "`PtrMetadata` is only supported on slices");
+                        return None;
+                    }
+                    let s = as_struct(ctx, fat_ty)?;
+                    let len_ty = s.field_ty(1)?;
+                    let op = ExtractOp::new(ctx, v, 1, len_ty);
+                    let result =
+                        pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+                    ins.append_op(ctx, &op);
+                    Some(result)
                 }
             }
         }
@@ -299,12 +678,60 @@ fn lower_rvalue(
             ins.append_op(ctx, &op);
             Some(result)
         }
+        Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::MutToConstPointer), operand, _) => {
+            lower_operand(ctx, ins, slots, body, operand, span, diags)
+        }
+        Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::Unsize), operand, _) => {
+            lower_unsize(ctx, ins, slots, body, operand, dest_ty, span, diags)
+        }
+        Rvalue::Cast(CastKind::PtrToPtr, operand, _) => {
+            let v = lower_operand(ctx, ins, slots, body, operand, span, diags)?;
+            let op = CastOp::new(ctx, dest_ty, v);
+            let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+            ins.append_op(ctx, &op);
+            Some(result)
+        }
         Rvalue::Cast(kind, ..) => {
-            diags.push(
-                span,
-                format!("cast kind `{kind:?}` is not yet supported: only integer-to-integer casts are supported"),
-            );
+            diags.push(span, format!("cast kind `{kind:?}` is not yet supported"));
             None
+        }
+        Rvalue::Aggregate(kind, operands) => {
+            use rustc_public::mir::AggregateKind;
+            match kind {
+                AggregateKind::Tuple | AggregateKind::Adt(..) | AggregateKind::Array(_) => {
+                    let mut fields = Vec::with_capacity(operands.len());
+                    for op in operands {
+                        fields.push(lower_operand(ctx, ins, slots, body, op, span, diags)?);
+                    }
+                    let op = AggregateOp::new(ctx, fields, dest_ty);
+                    let result =
+                        pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+                    ins.append_op(ctx, &op);
+                    Some(result)
+                }
+                other => {
+                    diags.push(
+                        span,
+                        format!("aggregate kind `{other:?}` is not yet supported"),
+                    );
+                    None
+                }
+            }
+        }
+        Rvalue::Repeat(operand, count) => {
+            let v = lower_operand(ctx, ins, slots, body, operand, span, diags)?;
+            let n = match count.eval_target_usize() {
+                Ok(n) => n,
+                Err(_) => {
+                    diags.push(span, "repeat count could not be evaluated");
+                    return None;
+                }
+            };
+            let fields = vec![v; n as usize];
+            let op = AggregateOp::new(ctx, fields, dest_ty);
+            let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+            ins.append_op(ctx, &op);
+            Some(result)
         }
         other => {
             diags.push(
@@ -314,6 +741,85 @@ fn lower_rvalue(
             None
         }
     }
+}
+
+fn lower_ref(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    slots: &HashMap<Local, (Value, TypeHandle)>,
+    body: &Body,
+    place: &Place,
+    dest_ty: TypeHandle,
+    span: rustc_public::ty::Span,
+    diags: &mut Diagnostics,
+) -> Option<Value> {
+    let p = lower_place(ctx, ins, slots, body, place, span, diags)?;
+    if is_fat_slice_ty(ctx, dest_ty) {
+        if let Some(len) = p.slice_len {
+            let op = AggregateOp::new(ctx, vec![p.addr, len], dest_ty);
+            let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+            ins.append_op(ctx, &op);
+            return Some(result);
+        }
+        if let Some(a) = as_array(ctx, p.ty) {
+            let len = a.len();
+            let elem = a.elem_type();
+            let zero = emit_usize_const(ctx, ins, 0);
+            let idx = IdxPtrOp::new(ctx, p.addr, zero, PtrType::get(ctx, elem).into());
+            let data = pliron::builtin::op_interfaces::OneResultInterface::get_result(&idx, ctx);
+            ins.append_op(ctx, &idx);
+            let len_v = emit_usize_const(ctx, ins, len);
+            let op = AggregateOp::new(ctx, vec![data, len_v], dest_ty);
+            let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+            ins.append_op(ctx, &op);
+            return Some(result);
+        }
+    }
+    Some(p.addr)
+}
+
+fn lower_unsize(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    slots: &HashMap<Local, (Value, TypeHandle)>,
+    body: &Body,
+    operand: &MirOperand,
+    dest_ty: TypeHandle,
+    span: rustc_public::ty::Span,
+    diags: &mut Diagnostics,
+) -> Option<Value> {
+    let src = lower_operand(ctx, ins, slots, body, operand, span, diags)?;
+    if !is_fat_slice_ty(ctx, dest_ty) {
+        diags.push(span, "only array-to-slice unsizing is supported");
+        return None;
+    }
+    let src_ty = match operand.ty(body.locals()) {
+        Ok(t) => ty_to_type_handle(ctx, t, span, diags)?,
+        Err(_) => {
+            diags.push(span, "could not type the unsize source");
+            return None;
+        }
+    };
+    let array_ty = match as_ptr_elem(ctx, src_ty) {
+        Some(t) => t,
+        None => {
+            diags.push(span, "unsize source is not a pointer to an array");
+            return None;
+        }
+    };
+    let Some(arr) = as_array(ctx, array_ty) else {
+        diags.push(span, "unsize source is not a pointer to an array");
+        return None;
+    };
+    let zero = emit_usize_const(ctx, ins, 0);
+    let idx = IdxPtrOp::new(ctx, src, zero, PtrType::get(ctx, arr.elem_type()).into());
+    let data = pliron::builtin::op_interfaces::OneResultInterface::get_result(&idx, ctx);
+    ins.append_op(ctx, &idx);
+    let len_v = emit_usize_const(ctx, ins, arr.len());
+    let op = AggregateOp::new(ctx, vec![data, len_v], dest_ty);
+    let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+    ins.append_op(ctx, &op);
+    Some(result)
 }
 
 fn binop_kind(
@@ -359,17 +865,14 @@ fn lower_operand(
 ) -> Option<Value> {
     match operand {
         MirOperand::Copy(place) | MirOperand::Move(place) => {
-            let (slot, ty) = place_slot(place, slots, span, diags)?;
-            let load = crate::dialect::LoadOp::new(ctx, slot, ty);
+            let p = lower_place(ctx, ins, slots, body, place, span, diags)?;
+            let load = crate::dialect::LoadOp::new(ctx, p.addr, p.ty);
             let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&load, ctx);
             ins.append_op(ctx, &load);
             Some(result)
         }
         MirOperand::Constant(c) => lower_const(ctx, ins, body, c, span, diags),
-        MirOperand::RuntimeChecks(_) => {
-            diags.push(span, "`cfg!`-style runtime checks are not yet supported");
-            None
-        }
+        MirOperand::RuntimeChecks(_) => Some(emit_bool_const(ctx, ins, true)),
     }
 }
 
@@ -483,7 +986,6 @@ fn lower_terminator(
             };
             let branches: Vec<(u128, BasicBlockIdx)> = targets.branches().collect();
             if branches.len() == 1 && branches[0].0 == 0 {
-                // `if` on a bool: branch 0 (false) is the else target, `otherwise` is the then target.
                 let else_dest = blocks[branches[0].1];
                 let then_dest = blocks[targets.otherwise()];
                 let op = CondBranchOp::new(ctx, discr_v, then_dest, else_dest);
@@ -552,7 +1054,15 @@ fn lower_terminator(
                 };
                 arg_vals.push(v);
             }
-            let Some((dest_slot, dest_ty)) = place_slot(destination, slots, span, diags) else {
+            let dest_is_unit = matches!(
+                destination.ty(body.locals()).ok().map(|t| t.kind()),
+                Some(TyKind::RigidTy(RigidTy::Tuple(fs))) if fs.is_empty()
+            );
+            if dest_is_unit {
+                diags.push(span, "calls returning `()` are not yet supported");
+                return false;
+            }
+            let Some(dest) = lower_place(ctx, ins, slots, body, destination, span, diags) else {
                 return false;
             };
             let callee_attr = IdentifierAttr::new(
@@ -562,10 +1072,10 @@ fn lower_terminator(
                     .try_into()
                     .expect("mangled names are valid identifiers"),
             );
-            let call = CallOp::new(ctx, callee_attr, arg_vals, dest_ty);
+            let call = CallOp::new(ctx, callee_attr, arg_vals, dest.ty);
             let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&call, ctx);
             ins.append_op(ctx, &call);
-            let store = crate::dialect::StoreOp::new(ctx, dest_slot, result);
+            let store = crate::dialect::StoreOp::new(ctx, dest.addr, result);
             ins.append_op(ctx, &store);
             callees.push(callee_instance);
 
@@ -581,12 +1091,23 @@ fn lower_terminator(
             }
             true
         }
-        TerminatorKind::Assert { .. } => {
-            diags.push(
-                span,
-                "runtime assertions (bounds/overflow checks) are not yet supported",
-            );
-            false
+        TerminatorKind::Assert {
+            cond,
+            expected,
+            target,
+            unwind,
+            ..
+        } => {
+            if matches!(unwind, rustc_public::mir::UnwindAction::Cleanup(_)) {
+                diags.push(span, "panic-unwinding asserts are not yet supported");
+                return false;
+            }
+            let Some(cond_v) = lower_operand(ctx, ins, slots, body, cond, span, diags) else {
+                return false;
+            };
+            let op = AssertOp::new(ctx, cond_v, *expected, blocks[*target]);
+            ins.append_op(ctx, &op);
+            true
         }
         other => {
             diags.push(

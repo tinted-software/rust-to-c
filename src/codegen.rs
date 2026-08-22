@@ -2,8 +2,9 @@
 //! available, GCC's `__builtin_unreachable`) from a module of `rc`-dialect [`FuncOp`]s.
 
 use crate::dialect::{
-    AllocaOp, BinOp, BinOpKind, BranchOp, CallOp, CastOp, CondBranchOp, ConstOp, LoadOp, NegOp,
-    NotOp, ReturnOp, StoreOp, SwitchOp, UnreachableOp,
+    AggregateOp, AllocaOp, ArrayType, AssertOp, BinOp, BinOpKind, BranchOp, CallOp, CastOp,
+    CheckedBinOp, CondBranchOp, ConstOp, ExtractOp, FieldPtrOp, IdxPtrOp, LoadOp, NegOp, NotOp,
+    PtrType, ReturnOp, StoreOp, StructType, SwitchOp, UnreachableOp,
 };
 use pliron::{
     basic_block::BasicBlock,
@@ -24,7 +25,7 @@ use pliron::{
     r#type::{TypeHandle, Typed},
     value::Value,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 pub fn emit_module(ctx: &Context, module: ModuleOp) -> String {
@@ -39,7 +40,19 @@ pub fn emit_module(ctx: &Context, module: ModuleOp) -> String {
     }
 
     let mut out = String::new();
-    out.push_str("#include <stdint.h>\n#include <stdbool.h>\n#include <stdlib.h>\n\n");
+    out.push_str(
+        "#include <stdint.h>\n#include <stdbool.h>\n#include <stdlib.h>\n#include <limits.h>\n\n",
+    );
+
+    let mut typedefs = String::new();
+    let mut seen = HashSet::new();
+    for f in &func_ops {
+        collect_func_types(ctx, f, &mut typedefs, &mut seen);
+    }
+    out.push_str(&typedefs);
+    if !typedefs.is_empty() {
+        out.push('\n');
+    }
 
     for f in &func_ops {
         writeln!(out, "{};", signature(ctx, f)).unwrap();
@@ -53,20 +66,106 @@ pub fn emit_module(ctx: &Context, module: ModuleOp) -> String {
     out
 }
 
-fn c_type(ctx: &Context, ty: TypeHandle) -> String {
-    let int_ty = ty
-        .deref(ctx)
-        .downcast_ref::<IntegerType>()
-        .expect("rc dialect only produces IntegerType-valued C values")
-        .clone();
-    if int_ty.width() == 1 {
-        return "bool".to_string();
+fn collect_func_types(ctx: &Context, f: &FuncOp, out: &mut String, seen: &mut HashSet<String>) {
+    let ty_handle = f.get_type(ctx);
+    let ty_ref = ty_handle.deref(ctx);
+    let func_ty = ty_ref
+        .downcast_ref::<FunctionType>()
+        .expect("FuncOp type is a FunctionType");
+    for ty in func_ty.arg_types().iter().chain(func_ty.res_types().iter()) {
+        emit_typedefs(ctx, *ty, out, seen);
     }
-    let prefix = match int_ty.signedness() {
-        Signedness::Unsigned => "uint",
-        _ => "int",
-    };
-    format!("{prefix}{}_t", int_ty.width())
+    let region = OneRegionInterface::get_region(f, ctx);
+    for b in region.deref(ctx).iter(ctx) {
+        for op_ptr in b.deref(ctx).iter(ctx) {
+            if let Some(alloca) = Operation::get_op::<AllocaOp>(op_ptr, ctx) {
+                if let Some(elem) = alloca.get_attr_elem_ty(ctx) {
+                    emit_typedefs(ctx, elem.get_type(ctx), out, seen);
+                }
+            }
+        }
+    }
+}
+
+fn emit_typedefs(ctx: &Context, ty: TypeHandle, out: &mut String, seen: &mut HashSet<String>) {
+    let t = ty.deref(ctx);
+    if let Some(p) = t.downcast_ref::<PtrType>() {
+        emit_typedefs(ctx, p.elem_type(), out, seen);
+        return;
+    }
+    if let Some(a) = t.downcast_ref::<ArrayType>().cloned() {
+        emit_typedefs(ctx, a.elem_type(), out, seen);
+        let name = array_typedef_name(ctx, &a);
+        if !seen.insert(name.clone()) {
+            return;
+        }
+        writeln!(
+            out,
+            "typedef struct {{ {} e[{}]; }} {name};",
+            c_type(ctx, a.elem_type()),
+            a.len()
+        )
+        .unwrap();
+        return;
+    }
+    if let Some(s) = t.downcast_ref::<StructType>().cloned() {
+        for (_fname, fty) in s.fields() {
+            emit_typedefs(ctx, fty, out, seen);
+        }
+        let name = s.name().to_string();
+        if !seen.insert(name.clone()) {
+            return;
+        }
+        write!(out, "typedef struct {{ ").unwrap();
+        for (fname, fty) in s.fields() {
+            write!(out, "{} {fname}; ", c_type(ctx, fty)).unwrap();
+        }
+        writeln!(out, "}} {name};").unwrap();
+    }
+}
+
+fn array_typedef_name(ctx: &Context, a: &ArrayType) -> String {
+    format!("rc_arr_{}_{}", c_type_tag(ctx, a.elem_type()), a.len())
+}
+
+fn c_type_tag(ctx: &Context, ty: TypeHandle) -> String {
+    c_type(ctx, ty)
+        .replace('*', "p")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
+}
+
+fn c_type(ctx: &Context, ty: TypeHandle) -> String {
+    let t = ty.deref(ctx);
+    if let Some(int_ty) = t.downcast_ref::<IntegerType>() {
+        if int_ty.width() == 1 {
+            return "bool".to_string();
+        }
+        let prefix = match int_ty.signedness() {
+            Signedness::Unsigned => "uint",
+            _ => "int",
+        };
+        return format!("{prefix}{}_t", int_ty.width());
+    }
+    if let Some(p) = t.downcast_ref::<PtrType>() {
+        return format!("{} *", c_type(ctx, p.elem_type()));
+    }
+    if let Some(s) = t.downcast_ref::<StructType>() {
+        return s.name().to_string();
+    }
+    if let Some(a) = t.downcast_ref::<ArrayType>().cloned() {
+        return array_typedef_name(ctx, &a);
+    }
+    panic!("unsupported type in C codegen: {}", ty.disp(ctx));
+}
+
+fn pointee(ctx: &Context, ptr_val: Value) -> TypeHandle {
+    let ty = ptr_val.get_type(ctx);
+    ty.deref(ctx)
+        .downcast_ref::<PtrType>()
+        .unwrap_or_else(|| panic!("expected pointer type, got {}", ty.disp(ctx)))
+        .elem_type()
 }
 
 fn signature(ctx: &Context, f: &FuncOp) -> String {
@@ -138,7 +237,6 @@ fn emit_function(ctx: &Context, f: &FuncOp, out: &mut String) {
         state.temps.insert(v, format!("_p{i}"));
     }
 
-    // First pass: declare every local (rc.alloca result) up front, C89-style.
     let mut local_idx = 0usize;
     for b in region.deref(ctx).iter(ctx) {
         for op_ptr in b.deref(ctx).iter(ctx) {
@@ -153,7 +251,6 @@ fn emit_function(ctx: &Context, f: &FuncOp, out: &mut String) {
         }
     }
 
-    // Second pass: emit each block as a goto-labelled section.
     for (bb_idx, b) in region.deref(ctx).iter(ctx).enumerate() {
         writeln!(out, "bb{bb_idx}:;").unwrap();
         for op_ptr in b.deref(ctx).iter(ctx) {
@@ -163,16 +260,28 @@ fn emit_function(ctx: &Context, f: &FuncOp, out: &mut String) {
     out.push_str("}\n");
 }
 
+fn ptr_expr(_ctx: &Context, state: &FnState, v: Value) -> String {
+    if let Some((name, _)) = state.locals.get(&v) {
+        return format!("&{name}");
+    }
+    state
+        .temps
+        .get(&v)
+        .cloned()
+        .unwrap_or_else(|| panic!("pointer value used before its defining op was emitted: {v:?}"))
+}
+
 fn emit_op(ctx: &Context, op_ptr: Ptr<Operation>, state: &mut FnState, out: &mut String) {
     if Operation::get_op::<AllocaOp>(op_ptr, ctx).is_some() {
-        return; // declared up front
+        return;
     }
     if let Some(op) = Operation::get_op::<LoadOp>(op_ptr, ctx) {
         let slot = op.get_operand(ctx);
         let result = op.get_result(ctx);
-        let (slot_name, ty) = state.locals[&slot].clone();
+        let ty = result.get_type(ctx);
         let t = state.temp_for(ctx, result);
-        writeln!(out, "    {} {t} = {slot_name};", c_type(ctx, ty)).unwrap();
+        let p = ptr_expr(ctx, state, slot);
+        writeln!(out, "    {} {t} = *({p});", c_type(ctx, ty)).unwrap();
         return;
     }
     if let Some(op) = Operation::get_op::<StoreOp>(op_ptr, ctx) {
@@ -180,9 +289,103 @@ fn emit_op(ctx: &Context, op_ptr: Ptr<Operation>, state: &mut FnState, out: &mut
         let slot = opr.get_operand(0);
         let value = opr.get_operand(1);
         drop(opr);
-        let (slot_name, _) = state.locals[&slot].clone();
+        let p = ptr_expr(ctx, state, slot);
         let value_expr = value_expr(ctx, state, value);
-        writeln!(out, "    {slot_name} = {value_expr};").unwrap();
+        writeln!(out, "    *({p}) = {value_expr};").unwrap();
+        return;
+    }
+    if let Some(op) = Operation::get_op::<FieldPtrOp>(op_ptr, ctx) {
+        let base = op.get_operand(ctx);
+        let idx = op.field_index(ctx) as usize;
+        let result = op.get_result(ctx);
+        let base_pointee = pointee(ctx, base);
+        let field = field_c_name(ctx, base_pointee, idx);
+        let t = state.temp_for(ctx, result);
+        let p = ptr_expr(ctx, state, base);
+        writeln!(
+            out,
+            "    {} {t} = &({p})->{field};",
+            c_type(ctx, result.get_type(ctx))
+        )
+        .unwrap();
+        return;
+    }
+    if let Some(op) = Operation::get_op::<IdxPtrOp>(op_ptr, ctx) {
+        let opr = op.get_operation().deref(ctx);
+        let base = opr.get_operand(0);
+        let index = opr.get_operand(1);
+        drop(opr);
+        let result = op.get_result(ctx);
+        let t = state.temp_for(ctx, result);
+        let p = ptr_expr(ctx, state, base);
+        let i = value_expr(ctx, state, index);
+        let base_pointee = pointee(ctx, base);
+        let expr = if base_pointee
+            .deref(ctx)
+            .downcast_ref::<ArrayType>()
+            .is_some()
+        {
+            format!("&({p})->e[{i}]")
+        } else {
+            format!("&({p})[{i}]")
+        };
+        writeln!(
+            out,
+            "    {} {t} = {expr};",
+            c_type(ctx, result.get_type(ctx))
+        )
+        .unwrap();
+        return;
+    }
+    if let Some(op) = Operation::get_op::<AggregateOp>(op_ptr, ctx) {
+        let result = op.get_result(ctx);
+        let ty = result.get_type(ctx);
+        let opr = op.get_operation().deref(ctx);
+        let fields: Vec<Value> = opr.operands().collect();
+        drop(opr);
+        let t = state.temp_for(ctx, result);
+        if let Some(a) = ty.deref(ctx).downcast_ref::<ArrayType>().cloned() {
+            let elems: Vec<String> = fields
+                .into_iter()
+                .map(|v| value_expr(ctx, state, v))
+                .collect();
+            writeln!(
+                out,
+                "    {} {t} = {{ .e = {{ {} }} }};",
+                c_type(ctx, ty),
+                elems.join(", ")
+            )
+            .unwrap();
+            let _ = a;
+            return;
+        }
+        let inits: Vec<String> = fields
+            .into_iter()
+            .map(|v| value_expr(ctx, state, v))
+            .collect();
+        writeln!(
+            out,
+            "    {} {t} = {{ {} }};",
+            c_type(ctx, ty),
+            inits.join(", ")
+        )
+        .unwrap();
+        return;
+    }
+    if let Some(op) = Operation::get_op::<ExtractOp>(op_ptr, ctx) {
+        let base = op.get_operand(ctx);
+        let idx = op.field_index(ctx) as usize;
+        let result = op.get_result(ctx);
+        let base_ty = base.get_type(ctx);
+        let field = field_c_name(ctx, base_ty, idx);
+        let t = state.temp_for(ctx, result);
+        let e = value_expr(ctx, state, base);
+        writeln!(
+            out,
+            "    {} {t} = ({e}).{field};",
+            c_type(ctx, result.get_type(ctx))
+        )
+        .unwrap();
         return;
     }
     if let Some(op) = Operation::get_op::<ConstOp>(op_ptr, ctx) {
@@ -217,6 +420,83 @@ fn emit_op(ctx: &Context, op_ptr: Ptr<Operation>, state: &mut FnState, out: &mut
             c_binop(kind)
         )
         .unwrap();
+        return;
+    }
+    if let Some(op) = Operation::get_op::<CheckedBinOp>(op_ptr, ctx) {
+        let opr = op.get_operation().deref(ctx);
+        let lhs = opr.get_operand(0);
+        let rhs = opr.get_operand(1);
+        let result_ty = opr.get_result(0).get_type(ctx);
+        drop(opr);
+        let kind = op.kind(ctx);
+        let lhs_e = value_expr(ctx, state, lhs);
+        let rhs_e = value_expr(ctx, state, rhs);
+        let result = op.get_result(ctx);
+        let t = state.temp_for(ctx, result);
+        let s = result_ty
+            .deref(ctx)
+            .downcast_ref::<StructType>()
+            .cloned()
+            .expect("checked binop yields (T, bool)");
+        let val_ty = s.field_ty(0).expect("tuple field 0");
+        let val_cty = c_type(ctx, val_ty);
+        let vtmp = format!("_ov{}", state.next_temp);
+        state.next_temp += 1;
+        match kind {
+            BinOpKind::Add | BinOpKind::Sub | BinOpKind::Mul => {
+                let builtin = match kind {
+                    BinOpKind::Add => "__builtin_add_overflow",
+                    BinOpKind::Sub => "__builtin_sub_overflow",
+                    BinOpKind::Mul => "__builtin_mul_overflow",
+                    _ => unreachable!(),
+                };
+                writeln!(out, "    {val_cty} {vtmp};").unwrap();
+                writeln!(
+                    out,
+                    "    bool {vtmp}_o = {builtin}({lhs_e}, {rhs_e}, &{vtmp});"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "    {} {t} = {{ {vtmp}, {vtmp}_o }};",
+                    c_type(ctx, result_ty)
+                )
+                .unwrap();
+            }
+            BinOpKind::Div | BinOpKind::Rem => {
+                let min = signed_min_expr(&val_cty);
+                writeln!(
+                    out,
+                    "    {} {t} = {{ ({val_cty})({lhs_e} {} {rhs_e}), ({rhs_e} == 0) || ({lhs_e} == {min} && {rhs_e} == -1) }};",
+                    c_type(ctx, result_ty),
+                    c_binop(kind)
+                )
+                .unwrap();
+            }
+            BinOpKind::Shl | BinOpKind::Shr => {
+                let width = val_ty
+                    .deref(ctx)
+                    .downcast_ref::<IntegerType>()
+                    .map(|i| i.width())
+                    .unwrap_or(32);
+                writeln!(
+                    out,
+                    "    {} {t} = {{ ({val_cty})({lhs_e} {} {rhs_e}), ({rhs_e} >= {width}) }};",
+                    c_type(ctx, result_ty),
+                    c_binop(kind)
+                )
+                .unwrap();
+            }
+            _ => {
+                writeln!(
+                    out,
+                    "    {} {t} = {{ {lhs_e} {} {rhs_e}, false }};",
+                    c_type(ctx, result_ty),
+                    c_binop(kind)
+                )
+                .unwrap();
+            }
+        }
         return;
     }
     if let Some(op) = Operation::get_op::<NotOp>(op_ptr, ctx) {
@@ -293,6 +573,19 @@ fn emit_op(ctx: &Context, op_ptr: Ptr<Operation>, state: &mut FnState, out: &mut
         .unwrap();
         return;
     }
+    if let Some(op) = Operation::get_op::<AssertOp>(op_ptr, ctx) {
+        let cond = op.get_operand(ctx);
+        let cond_e = value_expr(ctx, state, cond);
+        let expected = op.expected(ctx);
+        let dest = state.blocks[&op.dest(ctx)];
+        let expected_c = if expected { "true" } else { "false" };
+        writeln!(
+            out,
+            "    if (({cond_e}) != {expected_c}) {{ abort(); }} goto bb{dest};"
+        )
+        .unwrap();
+        return;
+    }
     if let Some(op) = Operation::get_op::<SwitchOp>(op_ptr, ctx) {
         let discr = op.get_operand(ctx);
         let discr_e = value_expr(ctx, state, discr);
@@ -337,9 +630,32 @@ fn emit_op(ctx: &Context, op_ptr: Ptr<Operation>, state: &mut FnState, out: &mut
     unreachable!("codegen: unhandled rc-dialect op");
 }
 
+fn field_c_name(ctx: &Context, struct_ty: TypeHandle, idx: usize) -> String {
+    if let Some(s) = struct_ty.deref(ctx).downcast_ref::<StructType>() {
+        return s
+            .field_name(idx)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| format!("_{idx}"));
+    }
+    if struct_ty.deref(ctx).downcast_ref::<ArrayType>().is_some() {
+        return "e".into();
+    }
+    format!("_{idx}")
+}
+
+fn signed_min_expr(cty: &str) -> String {
+    match cty {
+        "int8_t" => "INT8_MIN".into(),
+        "int16_t" => "INT16_MIN".into(),
+        "int32_t" => "INT32_MIN".into(),
+        "int64_t" => "INT64_MIN".into(),
+        _ => "0".into(),
+    }
+}
+
 fn value_expr(_ctx: &Context, state: &FnState, v: Value) -> String {
     if let Some((name, _)) = state.locals.get(&v) {
-        return name.clone();
+        return format!("&{name}");
     }
     state
         .temps

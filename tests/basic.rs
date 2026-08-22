@@ -7,6 +7,14 @@ use std::process::Command;
 
 /// Runs the translator binary on `fixture`, returning its (status, stdout, stderr).
 fn translate(fixture: &str, out_dir: &Path) -> (std::process::ExitStatus, String, String) {
+    translate_with(fixture, out_dir, &["-C", "overflow-checks=off"])
+}
+
+fn translate_with(
+    fixture: &str,
+    out_dir: &Path,
+    extra: &[&str],
+) -> (std::process::ExitStatus, String, String) {
     let sysroot = String::from_utf8(
         Command::new("rustc")
             .args(["+nightly", "--print", "sysroot"])
@@ -30,13 +38,14 @@ fn translate(fixture: &str, out_dir: &Path) -> (std::process::ExitStatus, String
         .join("tests/fixtures")
         .join(fixture);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_rust-to-c"))
-        .args(["--crate-type", "lib", "-C", "overflow-checks=off", "-o"])
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rust-to-c"));
+    cmd.args(["--crate-type", "lib"]);
+    cmd.args(extra);
+    cmd.arg("-o")
         .arg(out_dir.join(fixture.replace(".rs", ".c")))
         .arg(&fixture_path)
-        .env("LD_LIBRARY_PATH", format!("{sysroot}/lib"))
-        .output()
-        .expect("failed to run translator");
+        .env("LD_LIBRARY_PATH", format!("{sysroot}/lib"));
+    let output = cmd.output().expect("failed to run translator");
 
     (
         output.status,
@@ -59,8 +68,12 @@ fn c_compiler() -> &'static str {
 /// `compute()` (mangled per rustc's v0 scheme) from `main`, runs it, and
 /// returns the process exit code.
 fn run_fixture(fixture: &str) -> i32 {
+    run_fixture_with(fixture, &["-C", "overflow-checks=off"]).unwrap()
+}
+
+fn run_fixture_with(fixture: &str, extra: &[&str]) -> Option<i32> {
     let dir = tempdir();
-    let (status, _stdout, stderr) = translate(fixture, &dir);
+    let (status, _stdout, stderr) = translate_with(fixture, &dir, extra);
     assert!(
         status.success(),
         "translator failed for {fixture}: {stderr}"
@@ -94,14 +107,14 @@ fn run_fixture(fixture: &str) -> i32 {
         .expect("failed to run C compiler");
     assert!(
         compile.status.success(),
-        "C compilation failed for {fixture}: {}",
+        "C compilation failed for {fixture}: {}\nC source:\n{c_source}",
         String::from_utf8_lossy(&compile.stderr)
     );
 
     let run = Command::new(&bin_path)
         .output()
         .expect("failed to run compiled binary");
-    run.status.code().expect("process exited via signal")
+    run.status.code()
 }
 
 fn tempdir() -> PathBuf {
@@ -147,7 +160,7 @@ fn unsupported_construct_is_rejected_with_diagnostic() {
     let (status, _stdout, stderr) = translate("unsupported.rs", &dir);
     assert!(
         !status.success(),
-        "translator should reject `&str` bindings, but it succeeded"
+        "translator should reject `f32`, but it succeeded"
     );
     assert!(
         stderr.contains("not yet supported"),
@@ -156,5 +169,39 @@ fn unsupported_construct_is_rejected_with_diagnostic() {
     assert!(
         stderr.contains("unsupported.rs"),
         "expected the diagnostic to name the source file, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn aggregates_compute_expected_value() {
+    // Point { 3, 4 } via a tuple: 3 + 4 == 7
+    assert_eq!(run_fixture("aggregates.rs"), 7);
+}
+
+#[test]
+fn arrays_compute_expected_value() {
+    // [1, 2, 3] summed == 6
+    assert_eq!(run_fixture("arrays.rs"), 6);
+}
+
+#[test]
+fn refs_and_slices_compute_expected_value() {
+    // add1(&10) + sum2(&[3, 7]) == 11 + 10 == 21
+    assert_eq!(run_fixture("refs.rs"), 21);
+}
+
+#[test]
+fn overflow_checked_add_without_overflow() {
+    assert_eq!(
+        run_fixture_with("overflow.rs", &["-C", "overflow-checks=on"]).unwrap(),
+        3
+    );
+}
+
+#[test]
+fn overflow_checked_add_aborts_on_overflow() {
+    assert!(
+        run_fixture_with("overflow_abort.rs", &["-C", "overflow-checks=on"]).is_none(),
+        "overflow should abort (exit via signal)"
     );
 }
