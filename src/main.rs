@@ -20,10 +20,12 @@ use pliron::builtin::ops::ModuleOp;
 use pliron::context::Context;
 use pliron::op::Op;
 use rustc_public::CompilerError;
+use rustc_public::ItemKind;
 use rustc_public::mir::mono::Instance;
 use rustc_public::run;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -58,12 +60,18 @@ fn translate() -> ControlFlow<()> {
             worklist.push(instance);
         }
     } else {
-        // No entry point (e.g. `--crate-type lib`): translate every local item with a body.
+        // Library crate (`core`/`alloc`/`std`, `--crate-type lib`): translate
+        // every monomorphic local function with a body.
         for item in rustc_public::all_local_items() {
+            if item.kind() != ItemKind::Fn
+                || item.is_foreign_item()
+                || item.requires_monomorphization()
+                || !item.has_body()
+            {
+                continue;
+            }
             if let Ok(instance) = Instance::try_from(item) {
-                if instance.body().is_some() {
-                    worklist.push(instance);
-                }
+                worklist.push(instance);
             }
         }
     }
@@ -73,7 +81,7 @@ fn translate() -> ControlFlow<()> {
         if !visited.insert(mangled) {
             continue;
         }
-        if instance.body().is_none() {
+        if !instance.has_body() {
             continue;
         }
         if let Some(lowered) = lower::lower_function(&mut ctx, instance, &mut diags) {
@@ -92,27 +100,43 @@ fn translate() -> ControlFlow<()> {
         return ControlFlow::Break(());
     }
 
-    let c_source = codegen::emit_module(&ctx, module);
     let out_path = output_path(&crate_name);
+    let c_source = codegen::emit_module(&ctx, module);
     if let Err(e) = std::fs::write(&out_path, c_source) {
         eprintln!("error: failed to write {}: {e}", out_path.display());
         HAD_ERRORS.store(true, Ordering::SeqCst);
         return ControlFlow::Break(());
     }
-    println!("{}", out_path.display());
-    ControlFlow::Break(())
+
+    // Tests pass `-o foo.c` and expect us to stop so rustc does not overwrite
+    // that file with an rlib. Cargo passes `-o libfoo.rlib` / a binary: write a
+    // sidecar `.c` and continue so metadata and rlibs are produced for `-Zbuild-std`.
+    if is_c_path(&out_path) {
+        ControlFlow::Break(())
+    } else {
+        ControlFlow::Continue(())
+    }
 }
 
-fn output_path(crate_name: &str) -> std::path::PathBuf {
+fn is_c_path(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "c")
+}
+
+fn output_path(crate_name: &str) -> PathBuf {
     let args: Vec<String> = std::env::args().collect();
     for (i, a) in args.iter().enumerate() {
-        if a == "-o" {
-            if let Some(p) = args.get(i + 1) {
-                return std::path::PathBuf::from(p);
-            }
-        } else if let Some(p) = a.strip_prefix("-o=") {
-            return std::path::PathBuf::from(p);
+        let p = if a == "-o" {
+            args.get(i + 1).map(PathBuf::from)
+        } else {
+            a.strip_prefix("-o=").map(PathBuf::from)
+        };
+        if let Some(p) = p {
+            return if is_c_path(&p) {
+                p
+            } else {
+                p.with_extension("c")
+            };
         }
     }
-    std::path::PathBuf::from(format!("{crate_name}.c"))
+    PathBuf::from(format!("{crate_name}.c"))
 }
