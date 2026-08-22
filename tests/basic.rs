@@ -72,6 +72,10 @@ fn run_fixture(fixture: &str) -> i32 {
 }
 
 fn run_fixture_with(fixture: &str, extra: &[&str]) -> Option<i32> {
+    run_fixture_with_harness(fixture, extra, "")
+}
+
+fn run_fixture_with_harness(fixture: &str, extra: &[&str], harness_extra: &str) -> Option<i32> {
     let dir = tempdir();
     let (status, _stdout, stderr) = translate_with(fixture, &dir, extra);
     assert!(
@@ -93,7 +97,9 @@ fn run_fixture_with(fixture: &str, extra: &[&str]) -> Option<i32> {
     let harness_path = dir.join("harness.c");
     std::fs::write(
         &harness_path,
-        format!("extern int {mangled}(void);\nint main(void) {{ return {mangled}(); }}\n"),
+        format!(
+            "{harness_extra}extern int {mangled}(void);\nint main(void) {{ return {mangled}(); }}\n"
+        ),
     )
     .unwrap();
 
@@ -243,4 +249,14 @@ fn nonnull_pattern_type() {
 #[test]
 fn str_literal_len() {
     assert_eq!(run_fixture("str.rs"), 2);
+}
+
+#[test]
+fn extern_c_call_is_prototyped() {
+    let extra =
+        "#include <stdint.h>\nint32_t rust_to_c_add(int32_t a, int32_t b) { return a + b; }\n";
+    assert_eq!(
+        run_fixture_with_harness("extern_c.rs", &["-C", "overflow-checks=off"], extra).unwrap(),
+        7
+    );
 }

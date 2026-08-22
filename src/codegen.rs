@@ -19,6 +19,7 @@ use pliron::{
         types::{FP32Type, FP64Type, FunctionType, IntegerType, Signedness},
     },
     context::{Context, Ptr},
+    identifier::Identifier,
     linked_list::ContainsLinkedList,
     op::Op,
     operation::Operation,
@@ -55,8 +56,15 @@ pub fn emit_module(ctx: &Context, module: ModuleOp) -> String {
         out.push('\n');
     }
 
+    let defined: HashSet<String> = func_ops
+        .iter()
+        .map(|f| f.get_symbol_name(ctx).to_string())
+        .collect();
     for f in &func_ops {
         writeln!(out, "{};", signature(ctx, f)).unwrap();
+    }
+    for proto in extern_prototypes(ctx, &func_ops, &defined) {
+        writeln!(out, "{proto};").unwrap();
     }
     out.push('\n');
 
@@ -79,6 +87,14 @@ fn collect_func_types(ctx: &Context, f: &FuncOp, out: &mut String, seen: &mut Ha
     let region = OneRegionInterface::get_region(f, ctx);
     for b in region.deref(ctx).iter(ctx) {
         for op_ptr in b.deref(ctx).iter(ctx) {
+            let opr = op_ptr.deref(ctx);
+            for i in 0..opr.get_num_results() {
+                emit_typedefs(ctx, opr.get_result(i).get_type(ctx), out, seen);
+            }
+            for operand in opr.operands() {
+                emit_typedefs(ctx, operand.get_type(ctx), out, seen);
+            }
+            drop(opr);
             if let Some(alloca) = Operation::get_op::<AllocaOp>(op_ptr, ctx) {
                 if let Some(elem) = alloca.get_attr_elem_ty(ctx) {
                     emit_typedefs(ctx, elem.get_type(ctx), out, seen);
@@ -199,6 +215,57 @@ fn pointee(ctx: &Context, ptr_val: Value) -> TypeHandle {
         .downcast_ref::<PtrType>()
         .unwrap_or_else(|| panic!("expected pointer type, got {}", ty.disp(ctx)))
         .elem_type()
+}
+
+/// Prototypes for direct calls whose bodies were not lowered (cross-crate items
+/// without MIR, `extern "C"` functions, etc.).
+fn extern_prototypes(ctx: &Context, func_ops: &[FuncOp], defined: &HashSet<String>) -> Vec<String> {
+    let mut protos: HashMap<String, String> = HashMap::new();
+    for f in func_ops {
+        let region = OneRegionInterface::get_region(f, ctx);
+        for b in region.deref(ctx).iter(ctx) {
+            for op_ptr in b.deref(ctx).iter(ctx) {
+                if let Some(op) = Operation::get_op::<CallOp>(op_ptr, ctx) {
+                    let name =
+                        Identifier::from((*op.get_attr_callee(ctx).unwrap()).clone()).to_string();
+                    if defined.contains(&name) || protos.contains_key(&name) {
+                        continue;
+                    }
+                    let opr = op.get_operation().deref(ctx);
+                    let ret = c_type(ctx, opr.get_result(0).get_type(ctx));
+                    let args: Vec<TypeHandle> = opr.operands().map(|v| v.get_type(ctx)).collect();
+                    drop(opr);
+                    protos.insert(name.clone(), c_prototype(&name, &ret, &args, ctx));
+                } else if let Some(op) = Operation::get_op::<CallVoidOp>(op_ptr, ctx) {
+                    let name = Identifier::from((*op.get_attr_void_callee(ctx).unwrap()).clone())
+                        .to_string();
+                    if defined.contains(&name) || protos.contains_key(&name) {
+                        continue;
+                    }
+                    let opr = op.get_operation().deref(ctx);
+                    let args: Vec<TypeHandle> = opr.operands().map(|v| v.get_type(ctx)).collect();
+                    drop(opr);
+                    protos.insert(name.clone(), c_prototype(&name, "void", &args, ctx));
+                }
+            }
+        }
+    }
+    let mut out: Vec<String> = protos.into_values().collect();
+    out.sort();
+    out
+}
+
+fn c_prototype(name: &str, ret: &str, args: &[TypeHandle], ctx: &Context) -> String {
+    let args_str = if args.is_empty() {
+        "void".to_string()
+    } else {
+        args.iter()
+            .enumerate()
+            .map(|(i, ty)| format!("{} _p{i}", c_type(ctx, *ty)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!("{ret} {name}({args_str})")
 }
 
 fn signature(ctx: &Context, f: &FuncOp) -> String {
