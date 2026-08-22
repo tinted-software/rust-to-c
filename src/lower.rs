@@ -129,7 +129,9 @@ pub fn lower_function(
         return None;
     }
     for (arg_idx, local_idx) in (1..=body.arg_locals().len()).enumerate() {
-        let (slot, _) = slots[&local_idx];
+        let Some(&(slot, _)) = slots.get(&local_idx) else {
+            continue;
+        };
         let param_val = entry.deref(ctx).get_argument(arg_idx);
         let store = crate::dialect::StoreOp::new(ctx, slot, param_val);
         ins.append_op(ctx, &store);
@@ -380,14 +382,29 @@ fn ty_to_type_handle(
                 Some(StructType::get(ctx, name, fields).into())
             }
             AdtKind::Enum => enum_to_type_handle(ctx, def, args, span, diags),
-            other => {
-                diags.push(
-                    span,
-                    format!(
-                        "ADT kind `{other:?}` is not yet supported: only structs and fieldless enums are supported"
-                    ),
-                );
-                None
+            AdtKind::Union => {
+                let variant = def.variants().into_iter().next()?;
+                let rust_fields = variant.fields();
+                let mut field_tys = Vec::with_capacity(rust_fields.len());
+                let mut field_names = Vec::with_capacity(rust_fields.len());
+                for (i, f) in rust_fields.iter().enumerate() {
+                    field_tys.push(ty_to_type_handle(ctx, f.ty_with_args(&args), span, diags)?);
+                    let n = f.name.clone();
+                    field_names.push(if n.is_empty() {
+                        ident(&format!("_{i}"))
+                    } else {
+                        ident(&n)
+                    });
+                }
+                let mut tag = format!("rc_u_{}", def.trimmed_name());
+                for f in &field_tys {
+                    tag.push('_');
+                    tag.push_str(&ty_c_tag(ctx, *f));
+                }
+                let name = ident(&tag);
+                let fields: Vec<(Identifier, TypeHandle)> =
+                    field_names.into_iter().zip(field_tys).collect();
+                Some(UnionType::get(ctx, name, fields).into())
             }
         },
         TyKind::RigidTy(RigidTy::Array(elem, len)) => {
@@ -801,6 +818,9 @@ fn lower_rvalue(
         Rvalue::BinaryOp(op, lhs, rhs) => {
             let lhs_v = lower_operand(ctx, ins, slots, body, lhs, span, diags)?;
             let rhs_v = lower_operand(ctx, ins, slots, body, rhs, span, diags)?;
+            if matches!(op, MirBinOp::Cmp) {
+                return emit_cmp(ctx, ins, dest_ty, lhs_v, rhs_v);
+            }
             let kind = binop_kind(*op, span, diags)?;
             let op = BinOp::new(ctx, kind, dest_ty, lhs_v, rhs_v);
             let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
@@ -881,6 +901,21 @@ fn lower_rvalue(
         Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::Unsize), operand, _) => {
             lower_unsize(ctx, ins, slots, body, operand, dest_ty, span, diags)
         }
+        Rvalue::Cast(
+            CastKind::PointerCoercion(
+                PointerCoercion::ReifyFnPointer(_)
+                | PointerCoercion::UnsafeFnPointer
+                | PointerCoercion::ClosureFnPointer(_),
+            ),
+            operand,
+            _,
+        ) => {
+            let v = lower_operand(ctx, ins, slots, body, operand, span, diags)?;
+            let op = CastOp::new(ctx, dest_ty, v);
+            let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+            ins.append_op(ctx, &op);
+            Some(result)
+        }
         Rvalue::Cast(kind, ..) => {
             diags.push(span, format!("cast kind `{kind:?}` is not yet supported"));
             None
@@ -929,7 +964,10 @@ fn lower_rvalue(
                         Some(result)
                     }
                 }
-                AggregateKind::Tuple | AggregateKind::Adt(..) | AggregateKind::Array(_) => {
+                AggregateKind::Tuple
+                | AggregateKind::Adt(..)
+                | AggregateKind::Array(_)
+                | AggregateKind::RawPtr(..) => {
                     let mut fields = Vec::with_capacity(operands.len());
                     for op in operands {
                         fields.push(lower_operand(ctx, ins, slots, body, op, span, diags)?);
@@ -1071,6 +1109,32 @@ fn lower_unsize(
     let op = AggregateOp::new(ctx, vec![data, len_v], dest_ty);
     let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
     ins.append_op(ctx, &op);
+    Some(result)
+}
+
+fn emit_cmp(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    dest_ty: TypeHandle,
+    lhs: Value,
+    rhs: Value,
+) -> Option<Value> {
+    let bool_ty: TypeHandle = IntegerType::get(ctx, 1, Signedness::Signless).into();
+    let gt = BinOp::new(ctx, BinOpKind::Gt, bool_ty, lhs, rhs);
+    let lt = BinOp::new(ctx, BinOpKind::Lt, bool_ty, lhs, rhs);
+    let gt_v = pliron::builtin::op_interfaces::OneResultInterface::get_result(&gt, ctx);
+    let lt_v = pliron::builtin::op_interfaces::OneResultInterface::get_result(&lt, ctx);
+    ins.append_op(ctx, &gt);
+    ins.append_op(ctx, &lt);
+    let gt_c = CastOp::new(ctx, dest_ty, gt_v);
+    let lt_c = CastOp::new(ctx, dest_ty, lt_v);
+    let gt_i = pliron::builtin::op_interfaces::OneResultInterface::get_result(&gt_c, ctx);
+    let lt_i = pliron::builtin::op_interfaces::OneResultInterface::get_result(&lt_c, ctx);
+    ins.append_op(ctx, &gt_c);
+    ins.append_op(ctx, &lt_c);
+    let sub = BinOp::new(ctx, BinOpKind::Sub, dest_ty, gt_i, lt_i);
+    let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&sub, ctx);
+    ins.append_op(ctx, &sub);
     Some(result)
 }
 
@@ -1243,13 +1307,44 @@ fn lower_const(
             Some(result)
         }
         other => {
-            diags.push(
-                span,
-                format!("unsupported constant type `{other:?}` is not yet supported"),
-            );
-            None
+            let result_ty = ty_to_type_handle(ctx, ty, span, diags)?;
+            if is_zst_type(ctx, result_ty) {
+                match c.const_.kind() {
+                    ConstantKind::ZeroSized | ConstantKind::Allocated(_) => {
+                        let op = AggregateOp::new(ctx, vec![], result_ty);
+                        let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(
+                            &op, ctx,
+                        );
+                        ins.append_op(ctx, &op);
+                        Some(result)
+                    }
+                    _ => {
+                        diags.push(
+                            span,
+                            format!("unsupported constant type `{other:?}` is not yet supported"),
+                        );
+                        None
+                    }
+                }
+            } else {
+                diags.push(
+                    span,
+                    format!("unsupported constant type `{other:?}` is not yet supported"),
+                );
+                None
+            }
         }
     }
+}
+
+fn is_zst_type(ctx: &Context, ty: TypeHandle) -> bool {
+    if let Some(s) = as_struct(ctx, ty) {
+        return s.fields().all(|(_, f)| is_zst_type(ctx, f));
+    }
+    if let Some(u) = as_union(ctx, ty) {
+        return u.fields().all(|(_, f)| is_zst_type(ctx, f));
+    }
+    false
 }
 
 fn is_strlike_const_ty(ty: Ty) -> bool {

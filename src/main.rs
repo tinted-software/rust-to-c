@@ -44,6 +44,13 @@ fn main() -> ExitCode {
 }
 
 fn translate() -> ControlFlow<()> {
+    // Cargo build scripts must actually run on the host. Lowering them to C is
+    // not required for `-Zbuild-std`; let rustc's LLVM backend produce the
+    // `build_script_build` binary.
+    if is_host_build_script() {
+        return ControlFlow::Continue(());
+    }
+
     let crate_name = rustc_public::local_crate().name;
     let mut ctx = Context::new();
     let module = ModuleOp::new(
@@ -116,6 +123,11 @@ fn translate() -> ControlFlow<()> {
     } else {
         ControlFlow::Continue(())
     }
+}
+
+fn is_host_build_script() -> bool {
+    rustc_public::local_crate().name == "build_script_build"
+        || std::env::args().any(|a| a.ends_with("build.rs"))
 }
 
 fn is_c_path(path: &Path) -> bool {
