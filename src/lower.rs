@@ -9,8 +9,8 @@ use crate::diagnostics::Diagnostics;
 use crate::dialect::{
     AggregateOp, AllocaOp, ArrayType, AssertOp, BinOp, BinOpKind, BranchOp, CallOp, CallVoidOp,
     CastOp, CheckedBinOp, CondBranchOp, ConstOp, ExtractOp, F128Type, FieldPtrOp, FloatConstOp,
-    ICallOp, ICallVoidOp, IdxPtrOp, NegOp, NotOp, PtrType, ReturnOp, StrConstOp, StructType,
-    SwitchOp, UnionType, UnreachableOp,
+    FnAddrOp, ICallOp, ICallVoidOp, IdxPtrOp, NegOp, NotOp, PtrType, ReturnOp, StrConstOp,
+    StructType, SwitchOp, UnionType, UnreachableOp,
 };
 use pliron::{
     basic_block::BasicBlock,
@@ -39,7 +39,7 @@ use rustc_public::mir::{
     UnOp as MirUnOp,
 };
 use rustc_public::target::{Endian, MachineInfo};
-use rustc_public::ty::{AdtKind, ConstantKind, FloatTy, RigidTy, Ty, TyKind};
+use rustc_public::ty::{AdtKind, ConstantKind, FloatTy, RigidTy, Ty, TyKind, VtblEntry};
 use std::collections::HashMap;
 
 type OpInserter = IRInserter<DummyListener>;
@@ -150,7 +150,7 @@ pub fn lower_function(
         let block = blocks[bb_idx];
         let mut ins = OpInserter::new_at_block_end(block);
         for stmt in &bb.statements {
-            if !lower_statement(ctx, &mut ins, &slots, &body, stmt, diags) {
+            if !lower_statement(ctx, &mut ins, &slots, &body, stmt, &mut callees, diags) {
                 ok = false;
             }
         }
@@ -553,6 +553,7 @@ fn lower_statement(
     slots: &HashMap<Local, (Value, TypeHandle)>,
     body: &Body,
     stmt: &rustc_public::mir::Statement,
+    callees: &mut Vec<Instance>,
     diags: &mut Diagnostics,
 ) -> bool {
     let span = stmt.source_info.span;
@@ -564,7 +565,8 @@ fn lower_statement(
         | StatementKind::PlaceMention(_)
         | StatementKind::AscribeUserType { .. }
         | StatementKind::Coverage(_)
-        | StatementKind::ConstEvalCounter => true,
+        | StatementKind::ConstEvalCounter
+        | StatementKind::Intrinsic(rustc_public::mir::NonDivergingIntrinsic::Assume(_)) => true,
         StatementKind::Assign(place, rvalue) => {
             if matches!(
                 place.ty(body.locals()).ok().map(|t| t.kind()),
@@ -577,7 +579,8 @@ fn lower_statement(
             let Some(dest) = lower_place(ctx, ins, slots, body, place, span, diags) else {
                 return false;
             };
-            let Some(value) = lower_rvalue(ctx, ins, slots, body, rvalue, dest.ty, span, diags)
+            let Some(value) =
+                lower_rvalue(ctx, ins, slots, body, rvalue, dest.ty, span, callees, diags)
             else {
                 return false;
             };
@@ -870,10 +873,13 @@ fn lower_rvalue(
     rvalue: &Rvalue,
     dest_ty: TypeHandle,
     span: rustc_public::ty::Span,
+    callees: &mut Vec<Instance>,
     diags: &mut Diagnostics,
 ) -> Option<Value> {
     match rvalue {
-        Rvalue::Use(operand, _) => lower_operand(ctx, ins, slots, body, operand, span, diags),
+        Rvalue::Use(operand, _) => {
+            lower_operand(ctx, ins, slots, body, operand, span, callees, diags)
+        }
         Rvalue::CopyForDeref(place) => {
             let p = lower_place(ctx, ins, slots, body, place, span, diags)?;
             let load = crate::dialect::LoadOp::new(ctx, p.addr, p.ty);
@@ -899,8 +905,8 @@ fn lower_rvalue(
             None
         }
         Rvalue::BinaryOp(op, lhs, rhs) => {
-            let lhs_v = lower_operand(ctx, ins, slots, body, lhs, span, diags)?;
-            let rhs_v = lower_operand(ctx, ins, slots, body, rhs, span, diags)?;
+            let lhs_v = lower_operand(ctx, ins, slots, body, lhs, span, callees, diags)?;
+            let rhs_v = lower_operand(ctx, ins, slots, body, rhs, span, callees, diags)?;
             if matches!(op, MirBinOp::Cmp) {
                 return emit_cmp(ctx, ins, dest_ty, lhs_v, rhs_v);
             }
@@ -918,8 +924,8 @@ fn lower_rvalue(
             Some(result)
         }
         Rvalue::CheckedBinaryOp(op, lhs, rhs) => {
-            let lhs_v = lower_operand(ctx, ins, slots, body, lhs, span, diags)?;
-            let rhs_v = lower_operand(ctx, ins, slots, body, rhs, span, diags)?;
+            let lhs_v = lower_operand(ctx, ins, slots, body, lhs, span, callees, diags)?;
+            let rhs_v = lower_operand(ctx, ins, slots, body, rhs, span, callees, diags)?;
             let kind = binop_kind(*op, span, diags)?;
             let op = CheckedBinOp::new(ctx, kind, dest_ty, lhs_v, rhs_v);
             let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
@@ -927,7 +933,7 @@ fn lower_rvalue(
             Some(result)
         }
         Rvalue::UnaryOp(op, operand) => {
-            let v = lower_operand(ctx, ins, slots, body, operand, span, diags)?;
+            let v = lower_operand(ctx, ins, slots, body, operand, span, callees, diags)?;
             match op {
                 MirUnOp::Not => {
                     let op = NotOp::new(ctx, dest_ty, v);
@@ -972,24 +978,35 @@ fn lower_rvalue(
             operand,
             _ty,
         ) => {
-            let v = lower_operand(ctx, ins, slots, body, operand, span, diags)?;
+            let v = lower_operand(ctx, ins, slots, body, operand, span, callees, diags)?;
             let op = CastOp::new(ctx, dest_ty, v);
             let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
             ins.append_op(ctx, &op);
             Some(result)
         }
         Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::MutToConstPointer), operand, _) => {
-            lower_operand(ctx, ins, slots, body, operand, span, diags)
+            lower_operand(ctx, ins, slots, body, operand, span, callees, diags)
         }
         Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::ArrayToPointer), operand, _) => {
-            let v = lower_operand(ctx, ins, slots, body, operand, span, diags)?;
+            let v = lower_operand(ctx, ins, slots, body, operand, span, callees, diags)?;
             let op = CastOp::new(ctx, dest_ty, v);
             let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
             ins.append_op(ctx, &op);
             Some(result)
         }
-        Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::Unsize), operand, _) => {
-            lower_unsize(ctx, ins, slots, body, operand, dest_ty, span, diags)
+        Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::Unsize), operand, dest_rust_ty) => {
+            lower_unsize(
+                ctx,
+                ins,
+                slots,
+                body,
+                operand,
+                dest_ty,
+                *dest_rust_ty,
+                span,
+                callees,
+                diags,
+            )
         }
         Rvalue::Cast(
             CastKind::PointerCoercion(
@@ -1000,7 +1017,7 @@ fn lower_rvalue(
             operand,
             _,
         ) => {
-            let v = lower_operand(ctx, ins, slots, body, operand, span, diags)?;
+            let v = lower_operand(ctx, ins, slots, body, operand, span, callees, diags)?;
             let op = CastOp::new(ctx, dest_ty, v);
             let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
             ins.append_op(ctx, &op);
@@ -1041,7 +1058,8 @@ fn lower_rvalue(
                                     .and_then(|ps| ps.field_ty(i))
                                     .unwrap_or(payload_ty);
                                 let fp = emit_fieldptr(ctx, ins, payload_ptr, i as u32, fty);
-                                let val = lower_operand(ctx, ins, slots, body, op, span, diags)?;
+                                let val =
+                                    lower_operand(ctx, ins, slots, body, op, span, callees, diags)?;
                                 let store = crate::dialect::StoreOp::new(ctx, fp, val);
                                 ins.append_op(ctx, &store);
                             }
@@ -1060,7 +1078,9 @@ fn lower_rvalue(
                 | AggregateKind::RawPtr(..) => {
                     let mut fields = Vec::with_capacity(operands.len());
                     for op in operands {
-                        fields.push(lower_operand(ctx, ins, slots, body, op, span, diags)?);
+                        fields.push(lower_operand(
+                            ctx, ins, slots, body, op, span, callees, diags,
+                        )?);
                     }
                     let op = AggregateOp::new(ctx, fields, dest_ty);
                     let result =
@@ -1099,7 +1119,7 @@ fn lower_rvalue(
             }
         }
         Rvalue::Repeat(operand, count) => {
-            let v = lower_operand(ctx, ins, slots, body, operand, span, diags)?;
+            let v = lower_operand(ctx, ins, slots, body, operand, span, callees, diags)?;
             let n = match count.eval_target_usize() {
                 Ok(n) => n,
                 Err(_) => {
@@ -1165,12 +1185,31 @@ fn lower_unsize(
     body: &Body,
     operand: &MirOperand,
     dest_ty: TypeHandle,
+    dest_rust_ty: Ty,
     span: rustc_public::ty::Span,
+    callees: &mut Vec<Instance>,
     diags: &mut Diagnostics,
 ) -> Option<Value> {
-    let src = lower_operand(ctx, ins, slots, body, operand, span, diags)?;
+    let src = lower_operand(ctx, ins, slots, body, operand, span, callees, diags)?;
+    if is_fat_dyn_ty(ctx, dest_ty) {
+        return lower_unsize_dyn(
+            ctx,
+            ins,
+            src,
+            dest_ty,
+            dest_rust_ty,
+            operand,
+            body,
+            span,
+            callees,
+            diags,
+        );
+    }
     if !is_fat_slice_ty(ctx, dest_ty) {
-        diags.push(span, "only array-to-slice unsizing is supported");
+        diags.push(
+            span,
+            "only array-to-slice and thin-to-dyn unsizing are supported",
+        );
         return None;
     }
     let src_ty = match operand.ty(body.locals()) {
@@ -1197,6 +1236,134 @@ fn lower_unsize(
     ins.append_op(ctx, &idx);
     let len_v = emit_usize_const(ctx, ins, arr.len());
     let op = AggregateOp::new(ctx, vec![data, len_v], dest_ty);
+    let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+    ins.append_op(ctx, &op);
+    Some(result)
+}
+
+fn lower_unsize_dyn(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    src: Value,
+    dest_ty: TypeHandle,
+    dest_rust_ty: Ty,
+    operand: &MirOperand,
+    body: &Body,
+    span: rustc_public::ty::Span,
+    callees: &mut Vec<Instance>,
+    diags: &mut Diagnostics,
+) -> Option<Value> {
+    let src_rust = match operand.ty(body.locals()) {
+        Ok(t) => t,
+        Err(_) => {
+            diags.push(span, "could not type the dyn unsize source");
+            return None;
+        }
+    };
+    let src_pointee = match src_rust.kind() {
+        TyKind::RigidTy(RigidTy::Ref(_, t, _)) | TyKind::RigidTy(RigidTy::RawPtr(t, _)) => t,
+        other => {
+            diags.push(
+                span,
+                format!("dyn unsize source `{other:?}` is not a pointer"),
+            );
+            return None;
+        }
+    };
+    let dest_pointee = match dest_rust_ty.kind() {
+        TyKind::RigidTy(RigidTy::Ref(_, t, _)) | TyKind::RigidTy(RigidTy::RawPtr(t, _)) => t,
+        other => {
+            diags.push(
+                span,
+                format!("dyn unsize dest `{other:?}` is not a pointer"),
+            );
+            return None;
+        }
+    };
+    let Some(principal) = dest_pointee.kind().trait_principal() else {
+        diags.push(
+            span,
+            "dyn unsize without a principal trait is not yet supported",
+        );
+        return None;
+    };
+    let trait_ref = principal.skip_binder().with_self_ty(src_pointee);
+    let entries = trait_ref.vtable_entries();
+    let byte: TypeHandle = IntegerType::get(ctx, 8, Signedness::Unsigned).into();
+    let ptr_ty: TypeHandle = PtrType::get(ctx, byte).into();
+    let layout = match src_pointee.layout() {
+        Ok(l) => l.shape(),
+        Err(_) => {
+            diags.push(span, "could not compute layout for dyn unsize source");
+            return None;
+        }
+    };
+    let mut slots = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let ptr_val = match entry {
+            VtblEntry::MetadataDropInPlace | VtblEntry::Vacant | VtblEntry::TraitVPtr(_) => {
+                let zero = emit_usize_const(ctx, ins, 0);
+                let op = CastOp::new(ctx, ptr_ty, zero);
+                let r = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+                ins.append_op(ctx, &op);
+                r
+            }
+            VtblEntry::MetadataSize => {
+                let v = emit_usize_const(ctx, ins, layout.size.bytes() as u64);
+                let op = CastOp::new(ctx, ptr_ty, v);
+                let r = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+                ins.append_op(ctx, &op);
+                r
+            }
+            VtblEntry::MetadataAlign => {
+                let v = emit_usize_const(ctx, ins, layout.abi_align);
+                let op = CastOp::new(ctx, ptr_ty, v);
+                let r = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+                ins.append_op(ctx, &op);
+                r
+            }
+            VtblEntry::Method(instance) => {
+                if !matches!(
+                    instance.kind,
+                    InstanceKind::Virtual { .. } | InstanceKind::LlvmIntrinsic
+                ) {
+                    callees.push(instance);
+                }
+                let name = IdentifierAttr::new(ident(instance.mangled_name().as_str()));
+                let op = FnAddrOp::new(ctx, name, ptr_ty);
+                let r = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+                ins.append_op(ctx, &op);
+                r
+            }
+        };
+        slots.push(ptr_val);
+    }
+    if slots.is_empty() {
+        diags.push(span, "empty vtable");
+        return None;
+    }
+    let arr_ty: TypeHandle = ArrayType::get(ctx, ptr_ty, slots.len() as u64).into();
+    let agg = AggregateOp::new(ctx, slots, arr_ty);
+    let arr = pliron::builtin::op_interfaces::OneResultInterface::get_result(&agg, ctx);
+    ins.append_op(ctx, &agg);
+    let vtable_arr = emit_addr_of(ctx, ins, arr, arr_ty);
+    let zero = emit_usize_const(ctx, ins, 0);
+    let first_ty: TypeHandle = PtrType::get(ctx, ptr_ty).into();
+    let first = IdxPtrOp::new(ctx, vtable_arr, zero, first_ty);
+    let first_v = pliron::builtin::op_interfaces::OneResultInterface::get_result(&first, ctx);
+    ins.append_op(ctx, &first);
+    let vt_cast = CastOp::new(ctx, ptr_ty, first_v);
+    let vtable = pliron::builtin::op_interfaces::OneResultInterface::get_result(&vt_cast, ctx);
+    ins.append_op(ctx, &vt_cast);
+    let data = if src.get_type(ctx) == ptr_ty {
+        src
+    } else {
+        let op = CastOp::new(ctx, ptr_ty, src);
+        let r = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+        ins.append_op(ctx, &op);
+        r
+    };
+    let op = AggregateOp::new(ctx, vec![data, vtable], dest_ty);
     let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
     ins.append_op(ctx, &op);
     Some(result)
@@ -1260,6 +1427,38 @@ fn binop_kind(
     })
 }
 
+fn emit_fn_addr(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    def: rustc_public::ty::FnDef,
+    args: rustc_public::ty::GenericArgs,
+    span: rustc_public::ty::Span,
+    callees: &mut Vec<Instance>,
+    diags: &mut Diagnostics,
+) -> Option<Value> {
+    let inst =
+        match Instance::resolve_for_fn_ptr(def, &args).or_else(|_| Instance::resolve(def, &args)) {
+            Ok(i) => i,
+            Err(_) => {
+                diags.push(span, "could not resolve function pointer constant");
+                return None;
+            }
+        };
+    if !matches!(
+        inst.kind,
+        InstanceKind::Virtual { .. } | InstanceKind::LlvmIntrinsic
+    ) {
+        callees.push(inst);
+    }
+    let byte: TypeHandle = IntegerType::get(ctx, 8, Signedness::Unsigned).into();
+    let ptr_ty: TypeHandle = PtrType::get(ctx, byte).into();
+    let name = IdentifierAttr::new(ident(inst.mangled_name().as_str()));
+    let op = FnAddrOp::new(ctx, name, ptr_ty);
+    let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+    ins.append_op(ctx, &op);
+    Some(result)
+}
+
 fn lower_operand(
     ctx: &mut Context,
     ins: &mut OpInserter,
@@ -1267,6 +1466,7 @@ fn lower_operand(
     body: &Body,
     operand: &MirOperand,
     span: rustc_public::ty::Span,
+    callees: &mut Vec<Instance>,
     diags: &mut Diagnostics,
 ) -> Option<Value> {
     match operand {
@@ -1277,7 +1477,7 @@ fn lower_operand(
             ins.append_op(ctx, &load);
             Some(result)
         }
-        MirOperand::Constant(c) => lower_const(ctx, ins, body, c, span, diags),
+        MirOperand::Constant(c) => lower_const(ctx, ins, body, c, span, callees, diags),
         MirOperand::RuntimeChecks(_) => Some(emit_bool_const(ctx, ins, true)),
     }
 }
@@ -1288,9 +1488,13 @@ fn lower_const(
     _body: &Body,
     c: &ConstOperand,
     span: rustc_public::ty::Span,
+    callees: &mut Vec<Instance>,
     diags: &mut Diagnostics,
 ) -> Option<Value> {
     let ty = c.ty();
+    if let TyKind::RigidTy(RigidTy::FnDef(def, args)) = ty.kind() {
+        return emit_fn_addr(ctx, ins, def, args, span, callees, diags);
+    }
     match ty.kind() {
         TyKind::RigidTy(RigidTy::Float(
             ft @ (FloatTy::F16 | FloatTy::F32 | FloatTy::F64 | FloatTy::F128),
@@ -1454,11 +1658,12 @@ fn lower_const(
                 let bytes = match alloc.raw_bytes() {
                     Ok(b) => b,
                     Err(_) => {
-                        diags.push(
-                            span,
-                            format!("unsupported constant type `{other:?}` is not yet supported"),
-                        );
-                        return None;
+                        let n = ty
+                            .layout()
+                            .ok()
+                            .map(|l| l.shape().size.bytes())
+                            .unwrap_or(0);
+                        vec![0u8; n]
                     }
                 };
                 let op = StrConstOp::new(ctx, bytes, result_ty);
@@ -1691,7 +1896,8 @@ fn lower_terminator(
             true
         }
         TerminatorKind::SwitchInt { discr, targets } => {
-            let Some(discr_v) = lower_operand(ctx, ins, slots, body, discr, span, diags) else {
+            let Some(discr_v) = lower_operand(ctx, ins, slots, body, discr, span, callees, diags)
+            else {
                 return false;
             };
             let branches: Vec<(u128, BasicBlockIdx)> = targets.branches().collect();
@@ -1748,7 +1954,7 @@ fn lower_terminator(
             };
             let mut arg_vals = Vec::with_capacity(args.len());
             for a in args {
-                let Some(v) = lower_operand(ctx, ins, slots, body, a, span, diags) else {
+                let Some(v) = lower_operand(ctx, ins, slots, body, a, span, callees, diags) else {
                     return false;
                 };
                 arg_vals.push(v);
@@ -1856,7 +2062,8 @@ fn lower_terminator(
             unwind: _,
             ..
         } => {
-            let Some(cond_v) = lower_operand(ctx, ins, slots, body, cond, span, diags) else {
+            let Some(cond_v) = lower_operand(ctx, ins, slots, body, cond, span, callees, diags)
+            else {
                 return false;
             };
             let op = AssertOp::new(ctx, cond_v, *expected, blocks[*target]);

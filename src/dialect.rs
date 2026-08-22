@@ -638,6 +638,32 @@ impl CallVoidOp {
     }
 }
 
+/// Address of a function symbol, used to populate vtables.
+#[pliron_op(
+    name = "rc.fnaddr",
+    format = "`@`attr($fn_sym, $IdentifierAttr) ` : ` type($0)",
+    interfaces = [pliron::builtin::op_interfaces::NOpdsInterface<0>, pliron::builtin::op_interfaces::OneResultInterface],
+    attributes = (fn_sym: IdentifierAttr),
+    verifier = "succ",
+)]
+pub struct FnAddrOp;
+
+impl FnAddrOp {
+    pub fn new(ctx: &mut Context, name: IdentifierAttr, result_ty: TypeHandle) -> Self {
+        let op = Operation::new(
+            ctx,
+            Self::get_concrete_op_info(),
+            vec![result_ty],
+            vec![],
+            vec![],
+            0,
+        );
+        let op = FnAddrOp { op };
+        op.set_attr_fn_sym(ctx, name);
+        op
+    }
+}
+
 /// Indirect call through a vtable slot: `((ret(*)(args))((void**)vtable)[slot])(args…)`.
 #[pliron_op(
     name = "rc.icall",

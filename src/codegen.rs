@@ -4,8 +4,8 @@
 use crate::dialect::{
     AggregateOp, AllocaOp, ArrayType, AssertOp, BinOp, BinOpKind, BranchOp, CallOp, CallVoidOp,
     CastOp, CheckedBinOp, CondBranchOp, ConstOp, ExtractOp, F128Type, FieldPtrOp, FloatConstOp,
-    ICallOp, ICallVoidOp, IdxPtrOp, LoadOp, NegOp, NotOp, PtrType, ReturnOp, StoreOp, StrConstOp,
-    StructType, SwitchOp, UnionType, UnreachableOp,
+    FnAddrOp, ICallOp, ICallVoidOp, IdxPtrOp, LoadOp, NegOp, NotOp, PtrType, ReturnOp, StoreOp,
+    StrConstOp, StructType, SwitchOp, UnionType, UnreachableOp,
 };
 use pliron::{
     basic_block::BasicBlock,
@@ -544,6 +544,20 @@ fn emit_op(ctx: &Context, op_ptr: Ptr<Operation>, state: &mut FnState, out: &mut
         writeln!(out, "    const uint8_t {arr}[{nbytes}] = {{ {inits} }};").unwrap();
         writeln!(out, "    {cty} {t};").unwrap();
         writeln!(out, "    memcpy(&{t}, {arr}, sizeof({t}));").unwrap();
+        return;
+    }
+    if let Some(op) = Operation::get_op::<FnAddrOp>(op_ptr, ctx) {
+        let name = op.get_attr_fn_sym(ctx).unwrap();
+        let result = op.get_result(ctx);
+        let t = state.temp_for(ctx, result);
+        writeln!(
+            out,
+            "    {} {t} = ({})&{};",
+            c_type(ctx, result.get_type(ctx)),
+            c_type(ctx, result.get_type(ctx)),
+            name.disp(ctx)
+        )
+        .unwrap();
         return;
     }
     if let Some(op) = Operation::get_op::<StrConstOp>(op_ptr, ctx) {
