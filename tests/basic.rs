@@ -275,3 +275,13 @@ fn byte_array_literal() {
 fn nested_str_ref_const() {
     assert_eq!(run_fixture("str_ref.rs"), 2);
 }
+
+#[test]
+fn int_ref_literal() {
+    assert_eq!(run_fixture("intref.rs"), 7);
+}
+
+#[test]
+fn diverging_call_in_dead_branch() {
+    assert_eq!(run_fixture("diverge.rs"), 4);
+}

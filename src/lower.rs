@@ -1297,27 +1297,58 @@ fn lower_const(
             ins.append_op(ctx, &const_op);
             Some(result)
         }
-        TyKind::RigidTy(RigidTy::Ref(_, _, _)) if is_strlike_const_ty(ty) => {
-            let bytes = match c.const_.kind() {
-                ConstantKind::Allocated(alloc) => match allocated_pointee_bytes(&alloc) {
+        TyKind::RigidTy(RigidTy::Ref(_, inner, _)) => match c.const_.kind() {
+            ConstantKind::Allocated(alloc) if is_strlike_const_ty(ty) => {
+                let bytes = match allocated_pointee_bytes(&alloc) {
                     Some(b) => b,
                     None => {
                         diags.push(span, "string constant bytes could not be read");
                         return None;
                     }
-                },
-                ConstantKind::ZeroSized => Vec::new(),
-                _ => {
-                    diags.push(span, "unsupported string constant kind");
+                };
+                let result_ty = ty_to_type_handle(ctx, ty, span, diags)?;
+                let op = StrConstOp::new(ctx, bytes, result_ty);
+                let result =
+                    pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+                ins.append_op(ctx, &op);
+                Some(result)
+            }
+            ConstantKind::ZeroSized if is_strlike_const_ty(ty) => {
+                let result_ty = ty_to_type_handle(ctx, ty, span, diags)?;
+                let op = StrConstOp::new(ctx, Vec::new(), result_ty);
+                let result =
+                    pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+                ins.append_op(ctx, &op);
+                Some(result)
+            }
+            ConstantKind::Allocated(alloc) => {
+                let pointee = match ref_pointee_alloc(&alloc) {
+                    Some(a) => a,
+                    None => {
+                        diags.push(span, "reference constant has no pointee allocation");
+                        return None;
+                    }
+                };
+                let val = lower_alloc_as_ty(ctx, ins, inner, &pointee, span, diags)?;
+                let inner_ty = ty_to_type_handle(ctx, inner, span, diags)?;
+                Some(emit_addr_of(ctx, ins, val, inner_ty))
+            }
+            ConstantKind::ZeroSized => {
+                let inner_ty = ty_to_type_handle(ctx, inner, span, diags)?;
+                if !is_zst_type(ctx, inner_ty) {
+                    diags.push(span, "zero-sized reference constant to a non-ZST");
                     return None;
                 }
-            };
-            let result_ty = ty_to_type_handle(ctx, ty, span, diags)?;
-            let op = StrConstOp::new(ctx, bytes, result_ty);
-            let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
-            ins.append_op(ctx, &op);
-            Some(result)
-        }
+                let op = AggregateOp::new(ctx, vec![], inner_ty);
+                let val = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+                ins.append_op(ctx, &op);
+                Some(emit_addr_of(ctx, ins, val, inner_ty))
+            }
+            _ => {
+                diags.push(span, "unsupported reference constant kind");
+                None
+            }
+        },
         other => {
             let result_ty = ty_to_type_handle(ctx, ty, span, diags)?;
             if is_zst_type(ctx, result_ty) {
@@ -1342,6 +1373,102 @@ fn lower_const(
                 diags.push(
                     span,
                     format!("unsupported constant type `{other:?}` is not yet supported"),
+                );
+                None
+            }
+        }
+    }
+}
+
+fn emit_addr_of(ctx: &mut Context, ins: &mut OpInserter, val: Value, elem_ty: TypeHandle) -> Value {
+    let alloca = AllocaOp::new(ctx, elem_ty);
+    let ptr = pliron::builtin::op_interfaces::OneResultInterface::get_result(&alloca, ctx);
+    ins.append_op(ctx, &alloca);
+    let store = crate::dialect::StoreOp::new(ctx, ptr, val);
+    ins.append_op(ctx, &store);
+    ptr
+}
+
+fn ref_pointee_alloc(alloc: &rustc_public::ty::Allocation) -> Option<rustc_public::ty::Allocation> {
+    let (_, rustc_public::ty::Prov(id)) = alloc.provenance.ptrs.first()?;
+    match GlobalAlloc::from(*id) {
+        GlobalAlloc::Memory(inner) => Some(inner),
+        _ => None,
+    }
+}
+
+fn lower_alloc_as_ty(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    ty: Ty,
+    alloc: &rustc_public::ty::Allocation,
+    span: rustc_public::ty::Span,
+    diags: &mut Diagnostics,
+) -> Option<Value> {
+    match ty.kind() {
+        TyKind::RigidTy(RigidTy::Bool)
+        | TyKind::RigidTy(RigidTy::Int(_))
+        | TyKind::RigidTy(RigidTy::Uint(_))
+        | TyKind::RigidTy(RigidTy::Char) => {
+            let dest_ty = ty_to_type_handle(ctx, ty, span, diags)?;
+            let raw = match alloc.read_uint() {
+                Ok(v) => v,
+                Err(_) => {
+                    diags.push(span, "integer pointee constant could not be read");
+                    return None;
+                }
+            };
+            emit_int_const(ctx, ins, dest_ty, raw)
+        }
+        TyKind::RigidTy(RigidTy::Float(ft)) => {
+            let bits_width = match ft {
+                FloatTy::F16 => 16u32,
+                FloatTy::F32 => 32u32,
+                FloatTy::F64 => 64u32,
+                FloatTy::F128 => 128u32,
+            };
+            let bytes = match alloc.raw_bytes() {
+                Ok(b) => b,
+                Err(_) => {
+                    diags.push(span, "float pointee bytes could not be read");
+                    return None;
+                }
+            };
+            let bits = read_float_bits(&bytes, bits_width, span, diags)?;
+            let int_ty = IntegerType::get(ctx, bits_width, Signedness::Unsigned);
+            let attr = IntegerAttr::new(int_ty, APInt::from_u128(bits, bw(bits_width as usize)));
+            let result_ty = ty_to_type_handle(ctx, ty, span, diags)?;
+            let op = FloatConstOp::new(ctx, attr, result_ty);
+            let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+            ins.append_op(ctx, &op);
+            Some(result)
+        }
+        TyKind::RigidTy(RigidTy::Ref(_, _, _)) if is_strlike_const_ty(ty) => {
+            let bytes = allocated_pointee_bytes(alloc)?;
+            let result_ty = ty_to_type_handle(ctx, ty, span, diags)?;
+            let op = StrConstOp::new(ctx, bytes, result_ty);
+            let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+            ins.append_op(ctx, &op);
+            Some(result)
+        }
+        TyKind::RigidTy(RigidTy::Ref(_, inner, _)) => {
+            let pointee = ref_pointee_alloc(alloc)?;
+            let val = lower_alloc_as_ty(ctx, ins, inner, &pointee, span, diags)?;
+            let inner_ty = ty_to_type_handle(ctx, inner, span, diags)?;
+            Some(emit_addr_of(ctx, ins, val, inner_ty))
+        }
+        _ => {
+            let dest_ty = ty_to_type_handle(ctx, ty, span, diags)?;
+            if is_zst_type(ctx, dest_ty) {
+                let op = AggregateOp::new(ctx, vec![], dest_ty);
+                let result =
+                    pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+                ins.append_op(ctx, &op);
+                Some(result)
+            } else {
+                diags.push(
+                    span,
+                    format!("unsupported pointee constant type `{ty:?}` is not yet supported"),
                 );
                 None
             }
@@ -1510,13 +1637,6 @@ fn lower_terminator(
             target,
             unwind: _,
         } => {
-            if target.is_none() {
-                diags.push(
-                    span,
-                    "diverging calls (e.g. `std::process::exit`) are not yet supported",
-                );
-                return false;
-            }
             let Ok(func_ty) = func.ty(body.locals()) else {
                 diags.push(span, "could not determine callee type");
                 return false;
@@ -1540,8 +1660,12 @@ fn lower_terminator(
                 destination.ty(body.locals()).ok().map(|t| t.kind()),
                 Some(TyKind::RigidTy(RigidTy::Tuple(fs))) if fs.is_empty()
             );
+            let dest_is_never = matches!(
+                destination.ty(body.locals()).ok().map(|t| t.kind()),
+                Some(TyKind::RigidTy(RigidTy::Never))
+            );
             let callee_attr = IdentifierAttr::new(ident(callee_instance.mangled_name().as_str()));
-            if dest_is_unit {
+            if dest_is_unit || dest_is_never || target.is_none() {
                 let call = CallVoidOp::new(ctx, callee_attr, arg_vals);
                 ins.append_op(ctx, &call);
             } else {
