@@ -295,3 +295,8 @@ fn never_return_in_dead_branch() {
 fn dyn_trait_virtual_call() {
     assert_eq!(run_fixture("dyn.rs"), 42);
 }
+
+#[test]
+fn inline_asm_add_immediate() {
+    assert_eq!(run_fixture("asm.rs"), 4);
+}

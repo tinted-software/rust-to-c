@@ -980,6 +980,92 @@ impl AssertOp {
     }
 }
 
+/// GNU C extended `asm`, recovered from a MIR `InlineAsm` terminator.
+///
+/// Operands are `n_outs` store addresses followed by input values. Constraints
+/// are `|`-separated, outputs first.
+#[pliron_op(
+    name = "rc.asm",
+    format = "attr($asm_tmpl, $BytesAttr)",
+    interfaces = [
+        pliron::builtin::op_interfaces::IsTerminatorInterface,
+        pliron::builtin::op_interfaces::NResultsInterface<0>
+    ],
+    attributes = (asm_tmpl: BytesAttr, asm_cons: BytesAttr, asm_clob: BytesAttr, asm_nouts: IntegerAttr),
+    verifier = "succ",
+)]
+pub struct AsmOp;
+
+impl AsmOp {
+    pub fn new(
+        ctx: &mut Context,
+        operands: Vec<Value>,
+        dest: Option<Ptr<BasicBlock>>,
+        template: Vec<u8>,
+        constraints: Vec<u8>,
+        clobbers: Vec<u8>,
+        n_outs: u32,
+    ) -> Self {
+        let succs = dest.into_iter().collect();
+        let op = Operation::new(
+            ctx,
+            Self::get_concrete_op_info(),
+            vec![],
+            operands,
+            succs,
+            0,
+        );
+        let op = AsmOp { op };
+        op.set_attr_asm_tmpl(ctx, BytesAttr::new(template));
+        op.set_attr_asm_cons(ctx, BytesAttr::new(constraints));
+        op.set_attr_asm_clob(ctx, BytesAttr::new(clobbers));
+        let idx_ty = pliron::builtin::types::IntegerType::get(
+            ctx,
+            32,
+            pliron::builtin::types::Signedness::Unsigned,
+        );
+        op.set_attr_asm_nouts(
+            ctx,
+            IntegerAttr::new(
+                idx_ty,
+                pliron::utils::apint::APInt::from_u128(
+                    n_outs as u128,
+                    pliron::utils::apint::bw(32),
+                ),
+            ),
+        );
+        op
+    }
+
+    pub fn template(&self, ctx: &Context) -> String {
+        String::from_utf8_lossy(self.get_attr_asm_tmpl(ctx).unwrap().as_ref()).into_owned()
+    }
+
+    pub fn constraints(&self, ctx: &Context) -> String {
+        String::from_utf8_lossy(self.get_attr_asm_cons(ctx).unwrap().as_ref()).into_owned()
+    }
+
+    pub fn clobbers(&self, ctx: &Context) -> String {
+        String::from_utf8_lossy(self.get_attr_asm_clob(ctx).unwrap().as_ref()).into_owned()
+    }
+
+    pub fn n_outs(&self, ctx: &Context) -> u32 {
+        self.get_attr_asm_nouts(ctx)
+            .expect("rc.asm must carry asm_nouts")
+            .value()
+            .to_u64() as u32
+    }
+
+    pub fn dest(&self, ctx: &Context) -> Option<Ptr<BasicBlock>> {
+        let opr = self.get_operation().deref(ctx);
+        if opr.get_num_successors() == 0 {
+            None
+        } else {
+            Some(opr.get_successor(0))
+        }
+    }
+}
+
 /// Marks unreachable code (diverging calls, `TerminatorKind::Unreachable`).
 #[pliron_op(
     name = "rc.unreachable",

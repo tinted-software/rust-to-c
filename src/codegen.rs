@@ -2,10 +2,10 @@
 //! available, GCC's `__builtin_unreachable`) from a module of `rc`-dialect [`FuncOp`]s.
 
 use crate::dialect::{
-    AggregateOp, AllocaOp, ArrayType, AssertOp, BinOp, BinOpKind, BranchOp, CallOp, CallVoidOp,
-    CastOp, CheckedBinOp, CondBranchOp, ConstOp, ExtractOp, F128Type, FieldPtrOp, FloatConstOp,
-    FnAddrOp, ICallOp, ICallVoidOp, IdxPtrOp, LoadOp, NegOp, NotOp, PtrType, ReturnOp, StoreOp,
-    StrConstOp, StructType, SwitchOp, UnionType, UnreachableOp,
+    AggregateOp, AllocaOp, ArrayType, AsmOp, AssertOp, BinOp, BinOpKind, BranchOp, CallOp,
+    CallVoidOp, CastOp, CheckedBinOp, CondBranchOp, ConstOp, ExtractOp, F128Type, FieldPtrOp,
+    FloatConstOp, FnAddrOp, ICallOp, ICallVoidOp, IdxPtrOp, LoadOp, NegOp, NotOp, PtrType,
+    ReturnOp, StoreOp, StrConstOp, StructType, SwitchOp, UnionType, UnreachableOp,
 };
 use pliron::{
     basic_block::BasicBlock,
@@ -900,6 +900,10 @@ fn emit_op(ctx: &Context, op_ptr: Ptr<Operation>, state: &mut FnState, out: &mut
         }
         return;
     }
+    if let Some(op) = Operation::get_op::<AsmOp>(op_ptr, ctx) {
+        emit_asm(ctx, state, &op, out);
+        return;
+    }
     if Operation::get_op::<UnreachableOp>(op_ptr, ctx).is_some() {
         out.push_str(
             "#ifdef __GNUC__\n    __builtin_unreachable();\n#else\n    abort();\n#endif\n",
@@ -907,6 +911,115 @@ fn emit_op(ctx: &Context, op_ptr: Ptr<Operation>, state: &mut FnState, out: &mut
         return;
     }
     unreachable!("codegen: unhandled rc-dialect op");
+}
+
+fn c_escape(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn emit_asm(ctx: &Context, state: &mut FnState, op: &AsmOp, out: &mut String) {
+    let tmpl = op.template(ctx);
+    let cons = op.constraints(ctx);
+    let clob = op.clobbers(ctx);
+    let n_outs = op.n_outs(ctx) as usize;
+    let opr = op.get_operation().deref(ctx);
+    let operands: Vec<Value> = opr.operands().collect();
+    drop(opr);
+    let cons_list: Vec<&str> = if cons.is_empty() {
+        Vec::new()
+    } else {
+        cons.split('|').collect()
+    };
+    writeln!(out, "    {{").unwrap();
+    let mut out_temps = Vec::new();
+    for i in 0..n_outs {
+        let addr = operands[i];
+        let elem = pointee(ctx, addr);
+        let t = format!("_ao{}", state.next_temp);
+        state.next_temp += 1;
+        let cty = c_type(ctx, elem);
+        let (base, reg) = split_reg(cons_list.get(i).copied().unwrap_or("=r"));
+        let plus = base.contains('+');
+        if let Some(reg) = reg {
+            writeln!(out, "        register {cty} {t} __asm__(\"{reg}\");").unwrap();
+        } else {
+            writeln!(out, "        {cty} {t};").unwrap();
+        }
+        if plus {
+            let p = ptr_expr(ctx, state, addr);
+            writeln!(out, "        {t} = *({p});").unwrap();
+        }
+        out_temps.push((t, base.replace('@', ""), addr));
+    }
+    let mut in_temps = Vec::new();
+    for (j, val) in operands.iter().skip(n_outs).enumerate() {
+        let cons_i = cons_list.get(n_outs + j).copied().unwrap_or("r");
+        let (base, reg) = split_reg(cons_i);
+        let e = value_expr(ctx, state, *val);
+        let cty = c_type(ctx, val.get_type(ctx));
+        let t = format!("_ai{}", state.next_temp);
+        state.next_temp += 1;
+        if let Some(reg) = reg {
+            writeln!(out, "        register {cty} {t} __asm__(\"{reg}\");").unwrap();
+            writeln!(out, "        {t} = {e};").unwrap();
+            in_temps.push((t, "r".to_string()));
+        } else {
+            writeln!(out, "        {cty} {t} = {e};").unwrap();
+            in_temps.push((t, base.to_string()));
+        }
+    }
+    writeln!(out, "        __asm__ __volatile__(\"{}\"", c_escape(&tmpl)).unwrap();
+    let outs_e: Vec<String> = out_temps
+        .iter()
+        .map(|(t, c, _)| format!("\"{c}\"({t})"))
+        .collect();
+    let ins_e: Vec<String> = in_temps
+        .iter()
+        .map(|(t, c)| format!("\"{c}\"({t})"))
+        .collect();
+    let clobs: Vec<String> = if clob.is_empty() {
+        Vec::new()
+    } else {
+        clob.split('|')
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("\"{}\"", c_escape(s)))
+            .collect()
+    };
+    writeln!(out, "            : {}", outs_e.join(", ")).unwrap();
+    writeln!(out, "            : {}", ins_e.join(", ")).unwrap();
+    writeln!(out, "            : {}", clobs.join(", ")).unwrap();
+    out.push_str("        );\n");
+    for (t, _, addr) in &out_temps {
+        let p = ptr_expr(ctx, state, *addr);
+        writeln!(out, "        *({p}) = {t};").unwrap();
+    }
+    out.push_str("    }\n");
+    if let Some(dest) = op.dest(ctx) {
+        let d = state.blocks[&dest];
+        writeln!(out, "    goto bb{d};").unwrap();
+    } else {
+        out.push_str(
+            "#ifdef __GNUC__\n    __builtin_unreachable();\n#else\n    abort();\n#endif\n",
+        );
+    }
+}
+
+fn split_reg(c: &str) -> (&str, Option<&str>) {
+    match c.split_once('@') {
+        Some((a, b)) => (a, Some(b)),
+        None => (c, None),
+    }
 }
 
 fn field_c_name(ctx: &Context, struct_ty: TypeHandle, idx: usize) -> String {

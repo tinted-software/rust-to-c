@@ -5,12 +5,13 @@
 //! [`Diagnostics`] entry and aborts only that function's lowering (the driver
 //! moves on to the next queued function so a single run reports everything).
 
+use crate::asm;
 use crate::diagnostics::Diagnostics;
 use crate::dialect::{
-    AggregateOp, AllocaOp, ArrayType, AssertOp, BinOp, BinOpKind, BranchOp, CallOp, CallVoidOp,
-    CastOp, CheckedBinOp, CondBranchOp, ConstOp, ExtractOp, F128Type, FieldPtrOp, FloatConstOp,
-    FnAddrOp, ICallOp, ICallVoidOp, IdxPtrOp, NegOp, NotOp, PtrType, ReturnOp, StrConstOp,
-    StructType, SwitchOp, UnionType, UnreachableOp,
+    AggregateOp, AllocaOp, ArrayType, AsmOp, AssertOp, BinOp, BinOpKind, BranchOp, CallOp,
+    CallVoidOp, CastOp, CheckedBinOp, CondBranchOp, ConstOp, ExtractOp, F128Type, FieldPtrOp,
+    FloatConstOp, FnAddrOp, ICallOp, ICallVoidOp, IdxPtrOp, NegOp, NotOp, PtrType, ReturnOp,
+    StrConstOp, StructType, SwitchOp, UnionType, UnreachableOp,
 };
 use pliron::{
     basic_block::BasicBlock,
@@ -2070,12 +2071,91 @@ fn lower_terminator(
             ins.append_op(ctx, &op);
             true
         }
-        other => {
-            diags.push(
-                span,
-                format!("unsupported terminator `{other:?}` is not yet supported"),
+        TerminatorKind::InlineAsm {
+            template,
+            operands,
+            options,
+            destination,
+            ..
+        } => {
+            let mut parsed = Vec::with_capacity(operands.len());
+            for op in operands {
+                let mut p = asm::parse_operand_raw(&op.raw_rpr);
+                p.has_place = op.out_place.is_some();
+                p.has_value = op.in_value.is_some();
+                parsed.push(p);
+            }
+            let plan = match asm::plan(template, &parsed, options, pointer_bits() == 64) {
+                Ok(p) => p,
+                Err(msg) => {
+                    diags.push(span, msg);
+                    return false;
+                }
+            };
+            let mut vals = Vec::new();
+            for slot in &plan.outputs {
+                let op = &operands[slot.rust_idx];
+                if let Some(place) = &op.out_place {
+                    let Some(p) = lower_place(ctx, ins, slots, body, place, span, diags) else {
+                        return false;
+                    };
+                    if parsed[slot.rust_idx].kind == asm::OpKind::InOut {
+                        if let Some(v) = &op.in_value {
+                            let Some(init) =
+                                lower_operand(ctx, ins, slots, body, v, span, callees, diags)
+                            else {
+                                return false;
+                            };
+                            let store = crate::dialect::StoreOp::new(ctx, p.addr, init);
+                            ins.append_op(ctx, &store);
+                        }
+                    }
+                    vals.push(p.addr);
+                } else {
+                    let ty: TypeHandle = IntegerType::get(ctx, 8, Signedness::Unsigned).into();
+                    let tmp = AllocaOp::new(ctx, ty);
+                    let addr =
+                        pliron::builtin::op_interfaces::OneResultInterface::get_result(&tmp, ctx);
+                    ins.append_op(ctx, &tmp);
+                    if parsed[slot.rust_idx].kind == asm::OpKind::InOut {
+                        if let Some(v) = &op.in_value {
+                            let Some(init) =
+                                lower_operand(ctx, ins, slots, body, v, span, callees, diags)
+                            else {
+                                return false;
+                            };
+                            let store = crate::dialect::StoreOp::new(ctx, addr, init);
+                            ins.append_op(ctx, &store);
+                        }
+                    }
+                    vals.push(addr);
+                }
+            }
+            for slot in &plan.inputs {
+                let op = &operands[slot.rust_idx];
+                let Some(v) = op.in_value.as_ref() else {
+                    diags.push(span, "asm input operand is missing a value");
+                    return false;
+                };
+                let Some(val) = lower_operand(ctx, ins, slots, body, v, span, callees, diags)
+                else {
+                    return false;
+                };
+                vals.push(val);
+            }
+            let (tmpl, cons, clob, nouts) = asm::encode_slots(&plan);
+            let dest = destination.map(|d| blocks[d]);
+            let asm_op = AsmOp::new(
+                ctx,
+                vals,
+                dest,
+                tmpl.into_bytes(),
+                cons.into_bytes(),
+                clob.into_bytes(),
+                nouts,
             );
-            false
+            ins.append_op(ctx, &asm_op);
+            true
         }
     }
 }

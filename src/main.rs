@@ -9,6 +9,7 @@ extern crate rustc_middle;
 extern crate rustc_public;
 extern crate rustc_public_bridge;
 
+mod asm;
 mod codegen;
 mod diagnostics;
 mod dialect;
