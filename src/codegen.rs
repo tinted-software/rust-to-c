@@ -4,8 +4,8 @@
 use crate::dialect::{
     AggregateOp, AllocaOp, ArrayType, AssertOp, BinOp, BinOpKind, BranchOp, CallOp, CallVoidOp,
     CastOp, CheckedBinOp, CondBranchOp, ConstOp, ExtractOp, F128Type, FieldPtrOp, FloatConstOp,
-    IdxPtrOp, LoadOp, NegOp, NotOp, PtrType, ReturnOp, StoreOp, StrConstOp, StructType, SwitchOp,
-    UnionType, UnreachableOp,
+    ICallOp, ICallVoidOp, IdxPtrOp, LoadOp, NegOp, NotOp, PtrType, ReturnOp, StoreOp, StrConstOp,
+    StructType, SwitchOp, UnionType, UnreachableOp,
 };
 use pliron::{
     basic_block::BasicBlock,
@@ -586,13 +586,26 @@ fn emit_op(ctx: &Context, op_ptr: Ptr<Operation>, state: &mut FnState, out: &mut
                 .unwrap();
             }
         } else {
-            writeln!(
-                out,
-                "    {} {t} = {{ (uint8_t*){arr}, {} }};",
-                c_type(ctx, ty),
-                bytes.len()
-            )
-            .unwrap();
+            let is_fat = ty.deref(ctx).downcast_ref::<StructType>().is_some_and(|s| {
+                s.field_name(0).map(|n| n.to_string()) == Some("ptr".into())
+                    && s.field_name(1).map(|n| n.to_string()) == Some("len".into())
+            });
+            if is_fat {
+                writeln!(
+                    out,
+                    "    {} {t} = {{ (uint8_t*){arr}, {} }};",
+                    c_type(ctx, ty),
+                    bytes.len()
+                )
+                .unwrap();
+            } else {
+                writeln!(out, "    {} {t};", c_type(ctx, ty)).unwrap();
+                writeln!(
+                    out,
+                    "    memcpy(&{t}, {arr}, sizeof({t}) < sizeof({arr}) ? sizeof({t}) : sizeof({arr}));"
+                )
+                .unwrap();
+            }
         }
         return;
     }
@@ -766,6 +779,46 @@ fn emit_op(ctx: &Context, op_ptr: Ptr<Operation>, state: &mut FnState, out: &mut
             .map(|v| value_expr(ctx, state, v))
             .collect();
         writeln!(out, "    {}({});", callee.disp(ctx), args_e.join(", ")).unwrap();
+        return;
+    }
+    if let Some(op) = Operation::get_op::<ICallOp>(op_ptr, ctx) {
+        let slot = op.slot_index(ctx);
+        let opr = op.get_operation().deref(ctx);
+        let mut ops: Vec<Value> = opr.operands().collect();
+        let result_ty = opr.get_result(0).get_type(ctx);
+        drop(opr);
+        let vtable = ops.remove(0);
+        let arg_tys: Vec<String> = ops.iter().map(|v| c_type(ctx, v.get_type(ctx))).collect();
+        let args_e: Vec<String> = ops.into_iter().map(|v| value_expr(ctx, state, v)).collect();
+        let vt_e = value_expr(ctx, state, vtable);
+        let result = op.get_result(ctx);
+        let t = state.temp_for(ctx, result);
+        let ret = c_type(ctx, result_ty);
+        writeln!(
+            out,
+            "    {ret} {t} = (({ret}(*)({}))((void**)({vt_e}))[{slot}])({});",
+            arg_tys.join(", "),
+            args_e.join(", ")
+        )
+        .unwrap();
+        return;
+    }
+    if let Some(op) = Operation::get_op::<ICallVoidOp>(op_ptr, ctx) {
+        let slot = op.slot_index(ctx);
+        let opr = op.get_operation().deref(ctx);
+        let mut ops: Vec<Value> = opr.operands().collect();
+        drop(opr);
+        let vtable = ops.remove(0);
+        let arg_tys: Vec<String> = ops.iter().map(|v| c_type(ctx, v.get_type(ctx))).collect();
+        let args_e: Vec<String> = ops.into_iter().map(|v| value_expr(ctx, state, v)).collect();
+        let vt_e = value_expr(ctx, state, vtable);
+        writeln!(
+            out,
+            "    ((void(*)({}))((void**)({vt_e}))[{slot}])({});",
+            arg_tys.join(", "),
+            args_e.join(", ")
+        )
+        .unwrap();
         return;
     }
     if let Some(op) = Operation::get_op::<BranchOp>(op_ptr, ctx) {

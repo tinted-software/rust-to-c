@@ -21,7 +21,7 @@ use pliron::context::Context;
 use pliron::op::Op;
 use rustc_public::CompilerError;
 use rustc_public::ItemKind;
-use rustc_public::mir::mono::Instance;
+use rustc_public::mir::mono::{Instance, InstanceKind};
 use rustc_public::run;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
@@ -84,6 +84,12 @@ fn translate() -> ControlFlow<()> {
     }
 
     while let Some(instance) = worklist.pop() {
+        if matches!(
+            instance.kind,
+            InstanceKind::Virtual { .. } | InstanceKind::LlvmIntrinsic
+        ) {
+            continue;
+        }
         let mangled = instance.mangled_name();
         if !visited.insert(mangled) {
             continue;

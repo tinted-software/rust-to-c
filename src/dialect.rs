@@ -638,6 +638,100 @@ impl CallVoidOp {
     }
 }
 
+/// Indirect call through a vtable slot: `((ret(*)(args))((void**)vtable)[slot])(args…)`.
+#[pliron_op(
+    name = "rc.icall",
+    format = "`[` attr($slot, $IntegerAttr) `]` `(` operands(CharSpace(`,`)) `)` ` : ` type($0)",
+    interfaces = [pliron::builtin::op_interfaces::OneResultInterface],
+    attributes = (slot: IntegerAttr),
+    verifier = "succ",
+)]
+pub struct ICallOp;
+
+impl ICallOp {
+    pub fn new(
+        ctx: &mut Context,
+        vtable: Value,
+        slot: u32,
+        args: Vec<Value>,
+        result_ty: TypeHandle,
+    ) -> Self {
+        let mut operands = vec![vtable];
+        operands.extend(args);
+        let op = Operation::new(
+            ctx,
+            Self::get_concrete_op_info(),
+            vec![result_ty],
+            operands,
+            vec![],
+            0,
+        );
+        let op = ICallOp { op };
+        let idx_ty = pliron::builtin::types::IntegerType::get(
+            ctx,
+            32,
+            pliron::builtin::types::Signedness::Unsigned,
+        );
+        let slot_attr = IntegerAttr::new(
+            idx_ty,
+            pliron::utils::apint::APInt::from_u128(slot as u128, pliron::utils::apint::bw(32)),
+        );
+        op.set_attr_slot(ctx, slot_attr);
+        op
+    }
+
+    pub fn slot_index(&self, ctx: &Context) -> u32 {
+        self.get_attr_slot(ctx)
+            .expect("rc.icall must carry a slot attribute")
+            .value()
+            .to_u64() as u32
+    }
+}
+
+/// Void-returning indirect vtable call.
+#[pliron_op(
+    name = "rc.icallvoid",
+    format = "`[` attr($void_slot, $IntegerAttr) `]` `(` operands(CharSpace(`,`)) `)`",
+    interfaces = [pliron::builtin::op_interfaces::NResultsInterface<0>],
+    attributes = (void_slot: IntegerAttr),
+    verifier = "succ",
+)]
+pub struct ICallVoidOp;
+
+impl ICallVoidOp {
+    pub fn new(ctx: &mut Context, vtable: Value, slot: u32, args: Vec<Value>) -> Self {
+        let mut operands = vec![vtable];
+        operands.extend(args);
+        let op = Operation::new(
+            ctx,
+            Self::get_concrete_op_info(),
+            vec![],
+            operands,
+            vec![],
+            0,
+        );
+        let op = ICallVoidOp { op };
+        let idx_ty = pliron::builtin::types::IntegerType::get(
+            ctx,
+            32,
+            pliron::builtin::types::Signedness::Unsigned,
+        );
+        let slot_attr = IntegerAttr::new(
+            idx_ty,
+            pliron::utils::apint::APInt::from_u128(slot as u128, pliron::utils::apint::bw(32)),
+        );
+        op.set_attr_void_slot(ctx, slot_attr);
+        op
+    }
+
+    pub fn slot_index(&self, ctx: &Context) -> u32 {
+        self.get_attr_void_slot(ctx)
+            .expect("rc.icallvoid must carry a slot attribute")
+            .value()
+            .to_u64() as u32
+    }
+}
+
 /// A floating-point literal, stored as IEEE bits.
 #[pliron_op(
     name = "rc.fconst",

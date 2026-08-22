@@ -285,3 +285,13 @@ fn int_ref_literal() {
 fn diverging_call_in_dead_branch() {
     assert_eq!(run_fixture("diverge.rs"), 4);
 }
+
+#[test]
+fn never_return_in_dead_branch() {
+    assert_eq!(run_fixture("never.rs"), 5);
+}
+
+#[test]
+fn dyn_trait_virtual_call() {
+    assert_eq!(run_fixture("dyn.rs"), 42);
+}

@@ -9,8 +9,8 @@ use crate::diagnostics::Diagnostics;
 use crate::dialect::{
     AggregateOp, AllocaOp, ArrayType, AssertOp, BinOp, BinOpKind, BranchOp, CallOp, CallVoidOp,
     CastOp, CheckedBinOp, CondBranchOp, ConstOp, ExtractOp, F128Type, FieldPtrOp, FloatConstOp,
-    IdxPtrOp, NegOp, NotOp, PtrType, ReturnOp, StrConstOp, StructType, SwitchOp, UnionType,
-    UnreachableOp,
+    ICallOp, ICallVoidOp, IdxPtrOp, NegOp, NotOp, PtrType, ReturnOp, StrConstOp, StructType,
+    SwitchOp, UnionType, UnreachableOp,
 };
 use pliron::{
     basic_block::BasicBlock,
@@ -32,7 +32,7 @@ use pliron::{
 use rustc_public::CrateDef;
 use rustc_public::CrateDefType;
 use rustc_public::mir::alloc::GlobalAlloc;
-use rustc_public::mir::mono::Instance;
+use rustc_public::mir::mono::{Instance, InstanceKind};
 use rustc_public::mir::{
     BasicBlockIdx, BinOp as MirBinOp, Body, CastKind, ConstOperand, Local, Operand as MirOperand,
     Place, PointerCoercion, ProjectionElem, Rvalue, StatementKind, Terminator, TerminatorKind,
@@ -63,6 +63,12 @@ pub fn lower_function(
     instance: Instance,
     diags: &mut Diagnostics,
 ) -> Option<Lowered> {
+    if matches!(
+        instance.kind,
+        InstanceKind::Virtual { .. } | InstanceKind::LlvmIntrinsic
+    ) {
+        return None;
+    }
     let body = instance.body()?;
     let name = ident(instance.mangled_name().as_str());
 
@@ -70,8 +76,9 @@ pub fn lower_function(
     for local in body.arg_locals() {
         arg_tys.push(ty_to_type_handle(ctx, local.ty, local.span, diags)?);
     }
-    let is_void =
-        matches!(body.ret_local().ty.kind(), TyKind::RigidTy(RigidTy::Tuple(fs)) if fs.is_empty());
+    let ret_kind = body.ret_local().ty.kind();
+    let is_void = matches!(ret_kind, TyKind::RigidTy(RigidTy::Never))
+        || matches!(ret_kind, TyKind::RigidTy(RigidTy::Tuple(fs)) if fs.is_empty());
     let ret_ty = if is_void {
         None
     } else {
@@ -342,6 +349,7 @@ fn ty_to_type_handle(
         TyKind::RigidTy(RigidTy::Char) => {
             Some(IntegerType::get(ctx, 32, Signedness::Unsigned).into())
         }
+        TyKind::RigidTy(RigidTy::Never) => unit_ty(ctx),
         TyKind::RigidTy(RigidTy::Float(FloatTy::F16)) => Some(FP16Type::get(ctx).into()),
         TyKind::RigidTy(RigidTy::Float(FloatTy::F32)) => Some(FP32Type::get(ctx).into()),
         TyKind::RigidTy(RigidTy::Float(FloatTy::F64)) => Some(FP64Type::get(ctx).into()),
@@ -439,6 +447,7 @@ fn ty_to_type_handle(
                     let elem_ty = ty_to_type_handle(ctx, elem, span, diags)?;
                     fat_slice_ty(ctx, elem_ty)
                 }
+                TyKind::RigidTy(RigidTy::Dynamic(..)) => fat_dyn_ty(ctx),
                 _ => {
                     let inner_ty = ty_to_type_handle(ctx, inner, span, diags)?;
                     Some(PtrType::get(ctx, inner_ty).into())
@@ -483,6 +492,19 @@ fn fat_slice_ty(ctx: &Context, elem_ty: TypeHandle) -> Option<TypeHandle> {
     )
 }
 
+fn fat_dyn_ty(ctx: &Context) -> Option<TypeHandle> {
+    let byte: TypeHandle = IntegerType::get(ctx, 8, Signedness::Unsigned).into();
+    let ptr_ty: TypeHandle = PtrType::get(ctx, byte).into();
+    Some(
+        StructType::get(
+            ctx,
+            ident("rc_dyn"),
+            vec![(ident("ptr"), ptr_ty), (ident("vtable"), ptr_ty)],
+        )
+        .into(),
+    )
+}
+
 fn slice_struct(
     ctx: &mut Context,
     elem: Ty,
@@ -502,6 +524,27 @@ fn is_fat_slice_ty(ctx: &Context, ty: TypeHandle) -> bool {
     }
     as_ptr_elem(ctx, s.field_ty(0).unwrap()).is_some()
         && s.field_name(0).map(|n| n.to_string()) == Some("ptr".into())
+        && s.field_name(1).map(|n| n.to_string()) == Some("len".into())
+}
+
+fn is_fat_ptr_ty(ctx: &Context, ty: TypeHandle) -> bool {
+    let Some(s) = as_struct(ctx, ty) else {
+        return false;
+    };
+    let Some(f0) = s.field_ty(0) else {
+        return false;
+    };
+    as_ptr_elem(ctx, f0).is_some()
+        && s.field_name(0).map(|n| n.to_string()) == Some("ptr".into())
+        && s.field_ty(1).is_some()
+}
+
+fn is_fat_dyn_ty(ctx: &Context, ty: TypeHandle) -> bool {
+    let Some(s) = as_struct(ctx, ty) else {
+        return false;
+    };
+    s.field_name(0).map(|n| n.to_string()) == Some("ptr".into())
+        && s.field_name(1).map(|n| n.to_string()) == Some("vtable".into())
 }
 
 fn lower_statement(
@@ -721,6 +764,37 @@ fn lower_place(
                 enum_variant = Some(variant_to_usize(*vidx));
                 place_ty = proj.ty(place_ty).ok()?;
             }
+            ProjectionElem::Subslice { from, to, from_end } => {
+                let elem_ty = as_array(ctx, ty).map(|a| a.elem_type()).unwrap_or(ty);
+                let start = emit_usize_const(ctx, ins, *from);
+                let result_ptr: TypeHandle = PtrType::get(ctx, elem_ty).into();
+                let op = IdxPtrOp::new(ctx, addr, start, result_ptr);
+                addr = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+                ins.append_op(ctx, &op);
+                let usize_t = usize_ty(ctx);
+                let new_len = if *from_end {
+                    let Some(len) = slice_len else {
+                        diags.push(span, "from-end subslice requires a slice length");
+                        return None;
+                    };
+                    let from_c = emit_usize_const(ctx, ins, *from);
+                    let to_c = emit_usize_const(ctx, ins, *to);
+                    let tmp = BinOp::new(ctx, BinOpKind::Sub, usize_t, len, from_c);
+                    let tmp_v =
+                        pliron::builtin::op_interfaces::OneResultInterface::get_result(&tmp, ctx);
+                    ins.append_op(ctx, &tmp);
+                    let sub = BinOp::new(ctx, BinOpKind::Sub, usize_t, tmp_v, to_c);
+                    let v =
+                        pliron::builtin::op_interfaces::OneResultInterface::get_result(&sub, ctx);
+                    ins.append_op(ctx, &sub);
+                    v
+                } else {
+                    emit_usize_const(ctx, ins, to.saturating_sub(*from))
+                };
+                slice_len = Some(new_len);
+                ty = elem_ty;
+                place_ty = proj.ty(place_ty).ok()?;
+            }
             other => {
                 diags.push(
                     span,
@@ -830,6 +904,13 @@ fn lower_rvalue(
             if matches!(op, MirBinOp::Cmp) {
                 return emit_cmp(ctx, ins, dest_ty, lhs_v, rhs_v);
             }
+            if matches!(op, MirBinOp::Offset) {
+                let op = IdxPtrOp::new(ctx, lhs_v, rhs_v, dest_ty);
+                let result =
+                    pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+                ins.append_op(ctx, &op);
+                return Some(result);
+            }
             let kind = binop_kind(*op, span, diags)?;
             let op = BinOp::new(ctx, kind, dest_ty, lhs_v, rhs_v);
             let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
@@ -864,7 +945,7 @@ fn lower_rvalue(
                 }
                 MirUnOp::PtrMetadata => {
                     let fat_ty = v.get_type(ctx);
-                    if !is_fat_slice_ty(ctx, fat_ty) {
+                    if !is_fat_ptr_ty(ctx, fat_ty) {
                         diags.push(span, "`PtrMetadata` is only supported on slices");
                         return None;
                     }
@@ -1153,16 +1234,16 @@ fn binop_kind(
     diags: &mut Diagnostics,
 ) -> Option<BinOpKind> {
     Some(match op {
-        MirBinOp::Add => BinOpKind::Add,
-        MirBinOp::Sub => BinOpKind::Sub,
-        MirBinOp::Mul => BinOpKind::Mul,
+        MirBinOp::Add | MirBinOp::AddUnchecked => BinOpKind::Add,
+        MirBinOp::Sub | MirBinOp::SubUnchecked => BinOpKind::Sub,
+        MirBinOp::Mul | MirBinOp::MulUnchecked => BinOpKind::Mul,
         MirBinOp::Div => BinOpKind::Div,
         MirBinOp::Rem => BinOpKind::Rem,
         MirBinOp::BitXor => BinOpKind::BitXor,
         MirBinOp::BitAnd => BinOpKind::BitAnd,
         MirBinOp::BitOr => BinOpKind::BitOr,
-        MirBinOp::Shl => BinOpKind::Shl,
-        MirBinOp::Shr => BinOpKind::Shr,
+        MirBinOp::Shl | MirBinOp::ShlUnchecked => BinOpKind::Shl,
+        MirBinOp::Shr | MirBinOp::ShrUnchecked => BinOpKind::Shr,
         MirBinOp::Eq => BinOpKind::Eq,
         MirBinOp::Lt => BinOpKind::Lt,
         MirBinOp::Le => BinOpKind::Le,
@@ -1369,6 +1450,22 @@ fn lower_const(
                         None
                     }
                 }
+            } else if let ConstantKind::Allocated(alloc) = c.const_.kind() {
+                let bytes = match alloc.raw_bytes() {
+                    Ok(b) => b,
+                    Err(_) => {
+                        diags.push(
+                            span,
+                            format!("unsupported constant type `{other:?}` is not yet supported"),
+                        );
+                        return None;
+                    }
+                };
+                let op = StrConstOp::new(ctx, bytes, result_ty);
+                let result =
+                    pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+                ins.append_op(ctx, &op);
+                Some(result)
             } else {
                 diags.push(
                     span,
@@ -1664,23 +1761,71 @@ fn lower_terminator(
                 destination.ty(body.locals()).ok().map(|t| t.kind()),
                 Some(TyKind::RigidTy(RigidTy::Never))
             );
-            let callee_attr = IdentifierAttr::new(ident(callee_instance.mangled_name().as_str()));
-            if dest_is_unit || dest_is_never || target.is_none() {
-                let call = CallVoidOp::new(ctx, callee_attr, arg_vals);
-                ins.append_op(ctx, &call);
-            } else {
-                let Some(dest) = lower_place(ctx, ins, slots, body, destination, span, diags)
-                else {
+            let is_void_call = dest_is_unit || dest_is_never || target.is_none();
+            if let InstanceKind::Virtual { idx } = callee_instance.kind {
+                let Some(recv) = arg_vals.first().copied() else {
+                    diags.push(span, "virtual call with no receiver");
                     return false;
                 };
-                let call = CallOp::new(ctx, callee_attr, arg_vals, dest.ty);
-                let result =
-                    pliron::builtin::op_interfaces::OneResultInterface::get_result(&call, ctx);
-                ins.append_op(ctx, &call);
-                let store = crate::dialect::StoreOp::new(ctx, dest.addr, result);
-                ins.append_op(ctx, &store);
+                let recv_ty = recv.get_type(ctx);
+                let Some(s) = as_struct(ctx, recv_ty).filter(|_| is_fat_dyn_ty(ctx, recv_ty))
+                else {
+                    diags.push(span, "virtual call receiver is not a `dyn` fat pointer");
+                    return false;
+                };
+                let Some(data_ty) = s.field_ty(0) else {
+                    diags.push(span, "dyn fat pointer is missing a data pointer");
+                    return false;
+                };
+                let Some(vt_ty) = s.field_ty(1) else {
+                    diags.push(span, "dyn fat pointer is missing a vtable pointer");
+                    return false;
+                };
+                let data_op = ExtractOp::new(ctx, recv, 0, data_ty);
+                let vt_op = ExtractOp::new(ctx, recv, 1, vt_ty);
+                let data =
+                    pliron::builtin::op_interfaces::OneResultInterface::get_result(&data_op, ctx);
+                let vtable =
+                    pliron::builtin::op_interfaces::OneResultInterface::get_result(&vt_op, ctx);
+                ins.append_op(ctx, &data_op);
+                ins.append_op(ctx, &vt_op);
+                let mut call_args = vec![data];
+                call_args.extend_from_slice(&arg_vals[1..]);
+                if is_void_call {
+                    let call = ICallVoidOp::new(ctx, vtable, idx as u32, call_args);
+                    ins.append_op(ctx, &call);
+                } else {
+                    let Some(dest) = lower_place(ctx, ins, slots, body, destination, span, diags)
+                    else {
+                        return false;
+                    };
+                    let call = ICallOp::new(ctx, vtable, idx as u32, call_args, dest.ty);
+                    let result =
+                        pliron::builtin::op_interfaces::OneResultInterface::get_result(&call, ctx);
+                    ins.append_op(ctx, &call);
+                    let store = crate::dialect::StoreOp::new(ctx, dest.addr, result);
+                    ins.append_op(ctx, &store);
+                }
+            } else {
+                let callee_attr =
+                    IdentifierAttr::new(ident(callee_instance.mangled_name().as_str()));
+                if is_void_call {
+                    let call = CallVoidOp::new(ctx, callee_attr, arg_vals);
+                    ins.append_op(ctx, &call);
+                } else {
+                    let Some(dest) = lower_place(ctx, ins, slots, body, destination, span, diags)
+                    else {
+                        return false;
+                    };
+                    let call = CallOp::new(ctx, callee_attr, arg_vals, dest.ty);
+                    let result =
+                        pliron::builtin::op_interfaces::OneResultInterface::get_result(&call, ctx);
+                    ins.append_op(ctx, &call);
+                    let store = crate::dialect::StoreOp::new(ctx, dest.addr, result);
+                    ins.append_op(ctx, &store);
+                }
+                callees.push(callee_instance);
             }
-            callees.push(callee_instance);
 
             match target {
                 Some(t) => {
