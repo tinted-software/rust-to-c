@@ -228,3 +228,8 @@ fn fieldless_enum_match() {
 fn char_as_i32() {
     assert_eq!(run_fixture("char.rs"), 65);
 }
+
+#[test]
+fn nonnull_pattern_type() {
+    assert_eq!(run_fixture("nonnull.rs"), 7);
+}

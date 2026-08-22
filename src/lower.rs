@@ -256,10 +256,7 @@ fn ty_to_type_handle(
         }
         TyKind::RigidTy(RigidTy::Float(FloatTy::F32)) => Some(FP32Type::get(ctx).into()),
         TyKind::RigidTy(RigidTy::Float(FloatTy::F64)) => Some(FP64Type::get(ctx).into()),
-        TyKind::RigidTy(RigidTy::Tuple(fields)) if fields.is_empty() => {
-            diags.push(span, "the unit type `()` as a value is not yet supported");
-            None
-        }
+        TyKind::RigidTy(RigidTy::Tuple(fields)) if fields.is_empty() => unit_ty(ctx),
         TyKind::RigidTy(RigidTy::Tuple(fields)) => {
             let mut field_tys = Vec::with_capacity(fields.len());
             for f in &fields {
@@ -336,6 +333,7 @@ fn ty_to_type_handle(
             };
             Some(ArrayType::get(ctx, elem_ty, n).into())
         }
+        TyKind::RigidTy(RigidTy::Pat(inner, _)) => ty_to_type_handle(ctx, inner, span, diags),
         TyKind::RigidTy(RigidTy::Slice(elem)) => slice_struct(ctx, elem, span, diags),
         TyKind::RigidTy(RigidTy::Ref(_, inner, _)) | TyKind::RigidTy(RigidTy::RawPtr(inner, _)) => {
             match inner.kind() {
@@ -361,6 +359,10 @@ fn ty_to_type_handle(
             None
         }
     }
+}
+
+fn unit_ty(ctx: &mut Context) -> Option<TypeHandle> {
+    Some(StructType::get(ctx, ident("rc_unit"), vec![]).into())
 }
 
 fn fat_slice_ty(ctx: &Context, elem_ty: TypeHandle) -> Option<TypeHandle> {
