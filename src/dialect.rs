@@ -128,6 +128,16 @@ impl UnionType {
     }
 }
 
+/// IEEE binary128 (`f128`), emitted as C `_Float128`.
+#[pliron_type(
+    name = "rc.f128",
+    format = "`f128`",
+    generate_get = true,
+    verifier = "succ"
+)]
+#[derive(Hash, PartialEq, Eq, Debug, Clone)]
+pub struct F128Type;
+
 /// A fixed-length array `[T; N]`, emitted as a C struct wrapping `T e[N]` so
 /// the value can be assigned and passed by value.
 #[pliron_type(

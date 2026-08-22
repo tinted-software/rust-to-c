@@ -8,15 +8,16 @@
 use crate::diagnostics::Diagnostics;
 use crate::dialect::{
     AggregateOp, AllocaOp, ArrayType, AssertOp, BinOp, BinOpKind, BranchOp, CallOp, CallVoidOp,
-    CastOp, CheckedBinOp, CondBranchOp, ConstOp, ExtractOp, FieldPtrOp, FloatConstOp, IdxPtrOp,
-    NegOp, NotOp, PtrType, ReturnOp, StrConstOp, StructType, SwitchOp, UnionType, UnreachableOp,
+    CastOp, CheckedBinOp, CondBranchOp, ConstOp, ExtractOp, F128Type, FieldPtrOp, FloatConstOp,
+    IdxPtrOp, NegOp, NotOp, PtrType, ReturnOp, StrConstOp, StructType, SwitchOp, UnionType,
+    UnreachableOp,
 };
 use pliron::{
     basic_block::BasicBlock,
     builtin::{
         attributes::{IdentifierAttr, IntegerAttr},
         ops::FuncOp,
-        types::{FP32Type, FP64Type, FunctionType, IntegerType, Signedness},
+        types::{FP16Type, FP32Type, FP64Type, FunctionType, IntegerType, Signedness},
     },
     context::{Context, Ptr},
     identifier::Identifier,
@@ -307,11 +308,17 @@ fn ty_c_tag(ctx: &Context, ty: TypeHandle) -> String {
     if let Some(a) = t.downcast_ref::<ArrayType>() {
         return format!("arr_{}_{}", ty_c_tag(ctx, a.elem_type()), a.len());
     }
+    if t.downcast_ref::<FP16Type>().is_some() {
+        return "f16".into();
+    }
     if t.downcast_ref::<FP32Type>().is_some() {
         return "float".into();
     }
     if t.downcast_ref::<FP64Type>().is_some() {
         return "double".into();
+    }
+    if t.downcast_ref::<F128Type>().is_some() {
+        return "f128".into();
     }
     "ty".into()
 }
@@ -335,8 +342,10 @@ fn ty_to_type_handle(
         TyKind::RigidTy(RigidTy::Char) => {
             Some(IntegerType::get(ctx, 32, Signedness::Unsigned).into())
         }
+        TyKind::RigidTy(RigidTy::Float(FloatTy::F16)) => Some(FP16Type::get(ctx).into()),
         TyKind::RigidTy(RigidTy::Float(FloatTy::F32)) => Some(FP32Type::get(ctx).into()),
         TyKind::RigidTy(RigidTy::Float(FloatTy::F64)) => Some(FP64Type::get(ctx).into()),
+        TyKind::RigidTy(RigidTy::Float(FloatTy::F128)) => Some(F128Type::get(ctx).into()),
         TyKind::RigidTy(RigidTy::Tuple(fields)) if fields.is_empty() => unit_ty(ctx),
         TyKind::RigidTy(RigidTy::Tuple(fields)) => {
             let mut field_tys = Vec::with_capacity(fields.len());
@@ -1202,11 +1211,14 @@ fn lower_const(
 ) -> Option<Value> {
     let ty = c.ty();
     match ty.kind() {
-        TyKind::RigidTy(RigidTy::Float(ft @ (FloatTy::F32 | FloatTy::F64))) => {
-            let bits_width = if matches!(ft, FloatTy::F32) {
-                32u32
-            } else {
-                64u32
+        TyKind::RigidTy(RigidTy::Float(
+            ft @ (FloatTy::F16 | FloatTy::F32 | FloatTy::F64 | FloatTy::F128),
+        )) => {
+            let bits_width = match ft {
+                FloatTy::F16 => 16u32,
+                FloatTy::F32 => 32u32,
+                FloatTy::F64 => 64u32,
+                FloatTy::F128 => 128u32,
             };
             let bits = match c.const_.kind() {
                 ConstantKind::Allocated(alloc) => {
@@ -1400,24 +1412,19 @@ fn read_float_bits(
     diags: &mut Diagnostics,
 ) -> Option<u128> {
     let n = (bits_width / 8) as usize;
-    if bytes.len() != n {
+    if bytes.len() != n || n > 16 {
         diags.push(span, "float constant has unexpected size");
         return None;
     }
-    let mut buf = [0u8; 8];
-    buf[..n].copy_from_slice(bytes);
-    let v = match MachineInfo::target_endianness() {
-        Endian::Little => u64::from_le_bytes(buf),
-        Endian::Big => {
-            buf.rotate_right(8 - n);
-            u64::from_be_bytes(buf)
-        }
-    };
-    if bits_width == 32 {
-        Some((v as u32) as u128)
-    } else {
-        Some(v as u128)
+    let mut buf = [0u8; 16];
+    match MachineInfo::target_endianness() {
+        Endian::Little => buf[..n].copy_from_slice(bytes),
+        Endian::Big => buf[16 - n..].copy_from_slice(bytes),
     }
+    Some(match MachineInfo::target_endianness() {
+        Endian::Little => u128::from_le_bytes(buf),
+        Endian::Big => u128::from_be_bytes(buf),
+    })
 }
 
 fn lower_terminator(

@@ -225,6 +225,11 @@ fn floats_cast_to_i32() {
 }
 
 #[test]
+fn f128_cast_to_i32() {
+    assert_eq!(run_fixture("f128.rs"), 7);
+}
+
+#[test]
 fn fieldless_enum_match() {
     // Lane::Right = 4 matches 20
     assert_eq!(run_fixture("enums.rs"), 20);

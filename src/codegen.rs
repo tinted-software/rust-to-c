@@ -3,9 +3,9 @@
 
 use crate::dialect::{
     AggregateOp, AllocaOp, ArrayType, AssertOp, BinOp, BinOpKind, BranchOp, CallOp, CallVoidOp,
-    CastOp, CheckedBinOp, CondBranchOp, ConstOp, ExtractOp, FieldPtrOp, FloatConstOp, IdxPtrOp,
-    LoadOp, NegOp, NotOp, PtrType, ReturnOp, StoreOp, StrConstOp, StructType, SwitchOp, UnionType,
-    UnreachableOp,
+    CastOp, CheckedBinOp, CondBranchOp, ConstOp, ExtractOp, F128Type, FieldPtrOp, FloatConstOp,
+    IdxPtrOp, LoadOp, NegOp, NotOp, PtrType, ReturnOp, StoreOp, StrConstOp, StructType, SwitchOp,
+    UnionType, UnreachableOp,
 };
 use pliron::{
     basic_block::BasicBlock,
@@ -16,7 +16,7 @@ use pliron::{
         },
         ops::{FuncOp, ModuleOp},
         type_interfaces::FunctionTypeInterface,
-        types::{FP32Type, FP64Type, FunctionType, IntegerType, Signedness},
+        types::{FP16Type, FP32Type, FP64Type, FunctionType, IntegerType, Signedness},
     },
     context::{Context, Ptr},
     identifier::Identifier,
@@ -192,21 +192,44 @@ fn c_type(ctx: &Context, ty: TypeHandle) -> String {
     if let Some(a) = t.downcast_ref::<ArrayType>().cloned() {
         return array_typedef_name(ctx, &a);
     }
+    if t.downcast_ref::<FP16Type>().is_some() {
+        return "_Float16".to_string();
+    }
     if t.downcast_ref::<FP32Type>().is_some() {
         return "float".to_string();
     }
     if t.downcast_ref::<FP64Type>().is_some() {
         return "double".to_string();
     }
+    if t.downcast_ref::<F128Type>().is_some() {
+        return "_Float128".to_string();
+    }
     panic!("unsupported type in C codegen: {}", ty.disp(ctx));
+}
+
+fn float_byte_width(ctx: &Context, ty: TypeHandle) -> usize {
+    let t = ty.deref(ctx);
+    if t.downcast_ref::<FP16Type>().is_some() {
+        2
+    } else if t.downcast_ref::<FP32Type>().is_some() {
+        4
+    } else if t.downcast_ref::<FP64Type>().is_some() {
+        8
+    } else if t.downcast_ref::<F128Type>().is_some() {
+        16
+    } else {
+        panic!("expected a float type, got {}", ty.disp(ctx));
+    }
 }
 
 fn is_scalar_ty(ctx: &Context, ty: TypeHandle) -> bool {
     let t = ty.deref(ctx);
     t.downcast_ref::<IntegerType>().is_some()
         || t.downcast_ref::<PtrType>().is_some()
+        || t.downcast_ref::<FP16Type>().is_some()
         || t.downcast_ref::<FP32Type>().is_some()
         || t.downcast_ref::<FP64Type>().is_some()
+        || t.downcast_ref::<F128Type>().is_some()
 }
 
 fn pointee(ctx: &Context, ptr_val: Value) -> TypeHandle {
@@ -508,21 +531,19 @@ fn emit_op(ctx: &Context, op_ptr: Ptr<Operation>, state: &mut FnState, out: &mut
         let ty = result.get_type(ctx);
         let t = state.temp_for(ctx, result);
         let cty = c_type(ctx, ty);
-        let bits_ty = if cty == "float" {
-            "uint32_t"
-        } else {
-            "uint64_t"
-        };
-        let bits_tmp = format!("_fb{}", state.next_temp);
+        let nbytes = float_byte_width(ctx, ty);
+        let raw = bits.value().to_u128();
+        let bytes = raw.to_le_bytes();
+        let arr = format!("_fb{}", state.next_temp);
         state.next_temp += 1;
-        writeln!(
-            out,
-            "    {bits_ty} {bits_tmp} = {}u;",
-            bits.value().to_string_decimal(false)
-        )
-        .unwrap();
+        let inits = bytes[..nbytes]
+            .iter()
+            .map(|b| b.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(out, "    const uint8_t {arr}[{nbytes}] = {{ {inits} }};").unwrap();
         writeln!(out, "    {cty} {t};").unwrap();
-        writeln!(out, "    memcpy(&{t}, &{bits_tmp}, sizeof({t}));").unwrap();
+        writeln!(out, "    memcpy(&{t}, {arr}, sizeof({t}));").unwrap();
         return;
     }
     if let Some(op) = Operation::get_op::<StrConstOp>(op_ptr, ctx) {
