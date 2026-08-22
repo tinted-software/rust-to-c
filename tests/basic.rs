@@ -136,6 +136,12 @@ fn call_computes_expected_value() {
 }
 
 #[test]
+fn cast_computes_expected_value() {
+    // `(1000i64 as i32 as u8 & 0xFF) as i32 + (1000 > 500) as i32 == 232 + 1 == 233`
+    assert_eq!(run_fixture("cast.rs"), 233);
+}
+
+#[test]
 fn unsupported_construct_is_rejected_with_diagnostic() {
     let dir = tempdir();
     let (status, _stdout, stderr) = translate("unsupported.rs", &dir);

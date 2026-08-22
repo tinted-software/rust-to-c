@@ -7,8 +7,8 @@
 
 use crate::diagnostics::Diagnostics;
 use crate::dialect::{
-    AllocaOp, BinOp, BinOpKind, BranchOp, CallOp, CondBranchOp, ConstOp, NegOp, NotOp, ReturnOp,
-    SwitchOp, UnreachableOp,
+    AllocaOp, BinOp, BinOpKind, BranchOp, CallOp, CastOp, CondBranchOp, ConstOp, NegOp, NotOp,
+    ReturnOp, SwitchOp, UnreachableOp,
 };
 use pliron::{
     basic_block::BasicBlock,
@@ -28,8 +28,8 @@ use pliron::{
 };
 use rustc_public::mir::mono::Instance;
 use rustc_public::mir::{
-    BasicBlockIdx, BinOp as MirBinOp, Body, ConstOperand, Local, Operand as MirOperand, Place,
-    Rvalue, StatementKind, Terminator, TerminatorKind, UnOp as MirUnOp,
+    BasicBlockIdx, BinOp as MirBinOp, Body, CastKind, ConstOperand, Local, Operand as MirOperand,
+    Place, Rvalue, StatementKind, Terminator, TerminatorKind, UnOp as MirUnOp,
 };
 use rustc_public::ty::{ConstantKind, RigidTy, Ty, TyKind};
 use std::collections::HashMap;
@@ -291,6 +291,20 @@ fn lower_rvalue(
                     None
                 }
             }
+        }
+        Rvalue::Cast(CastKind::IntToInt, operand, _ty) => {
+            let v = lower_operand(ctx, ins, slots, body, operand, span, diags)?;
+            let op = CastOp::new(ctx, dest_ty, v);
+            let result = pliron::builtin::op_interfaces::OneResultInterface::get_result(&op, ctx);
+            ins.append_op(ctx, &op);
+            Some(result)
+        }
+        Rvalue::Cast(kind, ..) => {
+            diags.push(
+                span,
+                format!("cast kind `{kind:?}` is not yet supported: only integer-to-integer casts are supported"),
+            );
+            None
         }
         other => {
             diags.push(

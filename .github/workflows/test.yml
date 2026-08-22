@@ -12,17 +12,12 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v6
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Rust Cache
-        uses: swatinem/rust-cache@v2
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
-
-      - name: Run tests with nextest
-        run: cargo nextest run
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          components: rust-src, rustc-dev, llvm-tools-preview
+          toolchain: nightly
+      - uses: swatinem/rust-cache@v2
+      - uses: wild-linker/action@latest
+      - uses: taiki-e/install-action@nextest
+      - run: cargo nextest run

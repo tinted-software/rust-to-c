@@ -2,8 +2,8 @@
 //! available, GCC's `__builtin_unreachable`) from a module of `rc`-dialect [`FuncOp`]s.
 
 use crate::dialect::{
-    AllocaOp, BinOp, BinOpKind, BranchOp, CallOp, CondBranchOp, ConstOp, LoadOp, NegOp, NotOp,
-    ReturnOp, StoreOp, SwitchOp, UnreachableOp,
+    AllocaOp, BinOp, BinOpKind, BranchOp, CallOp, CastOp, CondBranchOp, ConstOp, LoadOp, NegOp,
+    NotOp, ReturnOp, StoreOp, SwitchOp, UnreachableOp,
 };
 use pliron::{
     basic_block::BasicBlock,
@@ -242,6 +242,16 @@ fn emit_op(ctx: &Context, op_ptr: Ptr<Operation>, state: &mut FnState, out: &mut
         let result = op.get_result(ctx);
         let t = state.temp_for(ctx, result);
         writeln!(out, "    {} {t} = -{e};", c_type(ctx, result_ty)).unwrap();
+        return;
+    }
+    if let Some(op) = Operation::get_op::<CastOp>(op_ptr, ctx) {
+        let operand = op.get_operand(ctx);
+        let result_ty = op.get_operation().deref(ctx).get_result(0).get_type(ctx);
+        let e = value_expr(ctx, state, operand);
+        let result = op.get_result(ctx);
+        let t = state.temp_for(ctx, result);
+        let cty = c_type(ctx, result_ty);
+        writeln!(out, "    {cty} {t} = ({cty}){e};").unwrap();
         return;
     }
     if let Some(op) = Operation::get_op::<CallOp>(op_ptr, ctx) {

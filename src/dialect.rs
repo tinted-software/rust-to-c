@@ -241,6 +241,30 @@ impl NegOp {
     }
 }
 
+/// Integer-to-integer width/signedness cast (`rustc_public::mir::CastKind::IntToInt`),
+/// e.g. `x as i64` or `flag as i32`. The target type is the op's result type.
+#[pliron_op(
+    name = "rc.cast",
+    format = "$0 ` : ` type($0)",
+    interfaces = [pliron::builtin::op_interfaces::OneOpdInterface, pliron::builtin::op_interfaces::OneResultInterface],
+    verifier = "succ",
+)]
+pub struct CastOp;
+
+impl CastOp {
+    pub fn new(ctx: &mut Context, result_ty: TypeHandle, operand: Value) -> Self {
+        let op = Operation::new(
+            ctx,
+            Self::get_concrete_op_info(),
+            vec![result_ty],
+            vec![operand],
+            vec![],
+            0,
+        );
+        CastOp { op }
+    }
+}
+
 /// A direct (non-generic, non-trait, non-indirect) function call, `callee(args...) -> result`.
 #[pliron_op(
     name = "rc.call",
