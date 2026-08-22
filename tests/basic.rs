@@ -265,3 +265,8 @@ fn extern_c_call_is_prototyped() {
 fn byte_array_literal() {
     assert_eq!(run_fixture("byte_array.rs"), 97 + 98);
 }
+
+#[test]
+fn nested_str_ref_const() {
+    assert_eq!(run_fixture("str_ref.rs"), 2);
+}

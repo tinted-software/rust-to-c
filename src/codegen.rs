@@ -542,14 +542,28 @@ fn emit_op(ctx: &Context, op_ptr: Ptr<Operation>, state: &mut FnState, out: &mut
                 .join(", ")
         };
         writeln!(out, "    static const uint8_t {arr}[] = {{ {inits} }};").unwrap();
-        if ty.deref(ctx).downcast_ref::<PtrType>().is_some() {
-            writeln!(
-                out,
-                "    {} {t} = ({}){arr};",
-                c_type(ctx, ty),
-                c_type(ctx, ty)
-            )
-            .unwrap();
+        if let Some(p) = ty.deref(ctx).downcast_ref::<PtrType>() {
+            let elem = p.elem_type();
+            if elem.deref(ctx).downcast_ref::<StructType>().is_some() {
+                let fat = format!("_sf{}", state.next_temp);
+                state.next_temp += 1;
+                let fat_ty = c_type(ctx, elem);
+                writeln!(
+                    out,
+                    "    static {fat_ty} {fat} = {{ (uint8_t*){arr}, {} }};",
+                    bytes.len()
+                )
+                .unwrap();
+                writeln!(out, "    {} {t} = &{fat};", c_type(ctx, ty)).unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "    {} {t} = ({}){arr};",
+                    c_type(ctx, ty),
+                    c_type(ctx, ty)
+                )
+                .unwrap();
+            }
         } else {
             writeln!(
                 out,

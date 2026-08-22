@@ -1221,9 +1221,7 @@ fn lower_const(
             ins.append_op(ctx, &const_op);
             Some(result)
         }
-        TyKind::RigidTy(RigidTy::Ref(_, inner, _))
-            if is_str_or_byte_slice(inner) || is_byte_array(inner) =>
-        {
+        TyKind::RigidTy(RigidTy::Ref(_, _, _)) if is_strlike_const_ty(ty) => {
             let bytes = match c.const_.kind() {
                 ConstantKind::Allocated(alloc) => match allocated_pointee_bytes(&alloc) {
                     Some(b) => b,
@@ -1254,6 +1252,15 @@ fn lower_const(
     }
 }
 
+fn is_strlike_const_ty(ty: Ty) -> bool {
+    match ty.kind() {
+        TyKind::RigidTy(RigidTy::Ref(_, inner, _)) => {
+            is_str_or_byte_slice(inner) || is_byte_array(inner) || is_strlike_const_ty(inner)
+        }
+        _ => false,
+    }
+}
+
 fn is_str_or_byte_slice(inner: Ty) -> bool {
     match inner.kind() {
         TyKind::RigidTy(RigidTy::Str) => true,
@@ -1278,7 +1285,13 @@ fn is_byte_array(inner: Ty) -> bool {
 fn allocated_pointee_bytes(alloc: &rustc_public::ty::Allocation) -> Option<Vec<u8>> {
     if let Some((_, rustc_public::ty::Prov(id))) = alloc.provenance.ptrs.first() {
         return match GlobalAlloc::from(*id) {
-            GlobalAlloc::Memory(inner) => inner.raw_bytes().ok(),
+            GlobalAlloc::Memory(inner) => {
+                if inner.provenance.ptrs.is_empty() {
+                    inner.raw_bytes().ok()
+                } else {
+                    allocated_pointee_bytes(&inner)
+                }
+            }
             _ => None,
         };
     }
