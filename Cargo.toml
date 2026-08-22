@@ -1,0 +1,13 @@
+[package]
+name = "rust-to-c"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+annotate-snippets = "0.12.16"
+pliron = { git = "https://github.com/pliron-org/pliron", version = "0.17.0" }
+rootcause = "0.13.0"
+
+[package.metadata.rust-analyzer]
+rustc_private = true
